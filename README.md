@@ -1,4 +1,4 @@
-# Pwsh — PowerShell runspaces on Android
+# Subsystem - A PowerShell subsystem for Android.
 
 > A bespoke SDK in one PowerShell script, bringing in-process PowerShell
 > runspaces to Android—because “every system” should mean every system.
