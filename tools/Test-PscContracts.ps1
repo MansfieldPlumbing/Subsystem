@@ -47,6 +47,7 @@ class Paint {
     [long] $Y
     [int32] $Z
     [uint32] $Unsigned
+    static [long] Widen([int] $x) { return [long]$x }
 }
 '@)
         $retained = $api.OpenSemanticIndex($dir.FullName).Refresh()
@@ -75,12 +76,26 @@ class Paint {
         }
         $impostor = $reference::new()
         $impostor.Spelling = 'I32'
+        $widen = $pair[1].Members.Where({ $_.Name -ceq 'Widen' })[0]
+        $widen.ParameterReferences[0].ClrIdentity = $null
+        $widen.ResultReference.ClrIdentity = $null
+        $binding = $contractType::BindDeclared($pair[1],$widen.Name,@($i32),$true,$false)
+        if (![object]::ReferenceEquals($binding.Member,$widen) -or !$reference::Same($widen.ResultReference,$i64) -or
+            $null -ne $contractType::BindDeclared($pair[1],$widen.Name,@($i64),$true,$false)) {
+            throw 'Binding without managed names failed to retain the exact signed signature.'
+        }
+        $conflict = $reference::Signed(32)
+        $conflict.ClrIdentity = [uint32].AssemblyQualifiedName
+        try { $null = $reference::ManagedScalar($conflict); throw 'Accepted incompatible managed identity.' }
+        catch { if ($_.Exception.GetBaseException() -isnot [InvalidOperationException]) { throw } }
         foreach ($bad in @($impostor,$pair[1].Members[4].ResultReference,$pair[1].Members[0].ResultReference)) {
+            if ($null -ne $contractType::BindDeclared($pair[1],$widen.Name,@($bad),$true,$false)) { throw 'Bound a non-scalar as I32.' }
             try { $null = $contractType::ScalarStorageWidth($bad); throw 'Accepted non-scalar.' }
             catch { if ($_.Exception.GetBaseException() -isnot [NotSupportedException]) { throw } }
         }
         $record = $contractType::new()
         $record.Members = $fields
+        $fields[2].ResultReference = $i32
         foreach ($field in $fields) { $field.ResultReference.ClrIdentity = $null }
         if ($contractType::SealStorageLayout($record) -ne 6 -or
             (($fields | ForEach-Object { $contractType::StorageFieldSlot($record,$_) }) -join ',') -ne '0,2,4') {
@@ -94,7 +109,10 @@ class Paint {
             $instance = $reflection::AllocateInstance($space,0,$descriptor)
             $lease = $handles::OpenStorage($space,$instance,$descriptor)
             try {
-                if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[1],$i64) -ne 0) { throw 'Expected zero initialization.' }
+                foreach ($field in $fields) {
+                    if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$field,$field.ResultReference) -ne 0) { throw 'Expected zero initialization.' }
+                }
+                $reflection::WriteFieldScalar($space,$lease,$descriptor,$record,$fields[2],$i32,-17)
                 foreach ($value in [int]::MinValue,[int]::MaxValue) {
                     $reflection::WriteFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32,$value)
                     if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32) -ne $value) { throw 'I32 mismatch.' }
@@ -103,22 +121,42 @@ class Paint {
                     $reflection::WriteFieldScalar($space,$lease,$descriptor,$record,$fields[1],$i64,$value)
                     if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[1],$i64) -ne $value) { throw 'I64 mismatch.' }
                 }
-                try { $reflection::WriteFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32,2147483648L); throw 'Accepted I32 overflow.' }
-                catch { if ($_.Exception.GetBaseException() -isnot [OverflowException]) { throw } }
-                if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32) -ne [int]::MaxValue) { throw 'Overflow changed storage.' }
+                foreach ($outside in -2147483649L,2147483648L) {
+                    try { $reflection::WriteFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32,$outside); throw 'Accepted I32 overflow.' }
+                    catch { if ($_.Exception.GetBaseException() -isnot [OverflowException]) { throw } }
+                    if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[0],$i32) -ne [int]::MaxValue) { throw 'Overflow changed storage.' }
+                }
                 $twin = $contractType::new()
                 $twin.Members = $fields
                 $null = $contractType::SealStorageLayout($twin)
                 try { $null = $reflection::ReadFieldScalar($space,$lease,$descriptor,$twin,$fields[0],$i32); throw 'Accepted different definition.' }
                 catch { if ($_.Exception.GetBaseException() -isnot [InvalidCastException]) { throw } }
-                $null = $handles::Revoke($space,$instance)
+                if ($handles::Revoke($space,$instance) -ne 'Revoking') { throw 'Reclaimed pinned storage.' }
                 try { $null = $handles::OpenStorage($space,$instance,$descriptor); throw 'Reopened withdrawn storage.' }
                 catch { if (!$_.Exception.GetBaseException().Message.Contains('revoked or stale')) { throw } }
+                if ($reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[2],$i32) -ne -17) { throw 'Lost admitted use or corrupted adjacent field.' }
             } finally {
                 $handles::Close($space,$lease)
                 $null = $handles::Revoke($space,$instance)
             }
             if ($handles::State($space,$instance) -ne 'Stale') { throw 'Retired storage still live.' }
+            $replacement = $reflection::AllocateInstance($space,0,$descriptor)
+            try {
+                if ($handles::Slot($instance) -ne $handles::Slot($replacement) -or $instance -eq $replacement) { throw 'Expected reuse with a new generation.' }
+                try { $null = $handles::OpenStorage($space,$instance,$descriptor); throw 'Stale handle opened reused slot.' }
+                catch { if (!$_.Exception.GetBaseException().Message.Contains('revoked or stale')) { throw } }
+                try { $null = $reflection::ReadFieldScalar($space,$lease,$descriptor,$record,$fields[2],$i32); throw 'Released lease accessed reused slot.' }
+                catch { if ($_.Exception.GetBaseException() -isnot [InvalidOperationException]) { throw } }
+            } finally { $null = $handles::Revoke($space,$replacement) }
+            $cleaned = [Collections.Generic.List[object]]::new()
+            $resource = $handles::RegisterResource($space,0,$record,$contractType,[Action[object]]$cleaned.Add)
+            $pin = $handles::Open($space,$resource,$contractType)
+            try {
+                $null = $handles::Revoke($space,$resource)
+                if ($cleaned.Count) { throw 'Cleanup ran before drain.' }
+            } finally { $handles::Close($space,$pin) }
+            $null = $handles::Revoke($space,$resource)
+            if ($cleaned.Count -ne 1 -or ![object]::ReferenceEquals($cleaned[0],$record)) { throw 'Expected exactly one cleanup of the registered object.' }
         } finally { $null = $handles::Revoke($space,$descriptor) }
         'PASS STS I32/I64 identity, alignment, limits, overflow, definition checks and withdrawal without CLR names'
     }
