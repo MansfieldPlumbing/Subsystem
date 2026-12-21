@@ -13,12 +13,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $api = & $PscPath -Mode Api
 $doc = $api.OpenDocument((Resolve-Path -LiteralPath $Source).ProviderPath)
-$entry = @($doc.Query('Declaration','PixelApp','',256) | Where-Object Target -is [Management.Automation.Language.TypeDefinitionAst])
-if ($entry.Count -ne 1) { throw 'Expected one PixelApp class' }
+$entry = @($doc.Query('Declaration','Surface','',256) | Where-Object Target -is [Management.Automation.Language.TypeDefinitionAst])
+if ($entry.Count -ne 1) { throw 'Expected one Surface class' }
 $scope = $entry[0].Target.Parent.Parent
 $names = [string[]]@($scope.EndBlock.Statements.Where({$_ -is [Management.Automation.Language.TypeDefinitionAst]}).Name)
 $assembly = $api.LowerDeclarations($scope,$names)
-$app = [Activator]::CreateInstance($assembly.GetType('PixelApp',$true))
+$app = [Activator]::CreateInstance($assembly.GetType('Surface',$true))
 $pixels = [int[]]::new(512*512)
 $bytes = [byte[]]::new($pixels.Length*4)
 $actions = @{down=0;move=2;up=1;cancel=3;hold=-1}

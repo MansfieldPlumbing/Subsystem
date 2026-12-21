@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 Import-Module "$PSScriptRoot/../modules/GraphicsBindings.psm1" -Force
 $api = & $PscPath -Mode Api
 $type = Get-PscGraphicsType $api "$PSScriptRoot/../scripts/graphics/DrawingSurface.ps1" DrawingSurface
-$cube = [Activator]::CreateInstance((Get-PscGraphicsType $api "$PSScriptRoot/../scripts/graphics/Cube.ps1" PixelApp))
+$cube = [Activator]::CreateInstance((Get-PscGraphicsType $api "$PSScriptRoot/../scripts/graphics/Cube.ps1" Surface))
 $size = 128
 $pixels = [int[]]::new($size*$size)
 $null = $cube.Frame($pixels,$size,$size,0.0)

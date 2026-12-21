@@ -53,7 +53,7 @@ $runtime = $api.OpenRuntime($directory)
 try {
     $types = $project.Units.Where({ $_.Kind -eq 'class' })
     $contracts = $runtime.Contracts($project, $types)
-    $app = $contracts.Where({ $_.Name -ceq 'PixelApp' })[0]
+    $app = $contracts.Where({ $_.Name -ceq 'Surface' })[0]
     $app.Members.Where({ $_.Name -ceq 'Move' })[0].ResultReference.Definition.Name
 } finally {
     $runtime.Close()

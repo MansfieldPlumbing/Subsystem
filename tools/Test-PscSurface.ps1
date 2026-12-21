@@ -4,9 +4,9 @@ $ErrorActionPreference = 'Stop'
 $ws = [Reflection.Assembly]::LoadFrom($WorkspacePath)
 $assembly = [Reflection.Assembly]::LoadFrom($AppPath)
 if ($assembly.GetReferencedAssemblies().Name -cne 'System.Private.CoreLib') { throw 'Unexpected app dependency' }
-$appType = $assembly.GetType('PixelApp',$true)
+$appType = $assembly.GetType('Surface',$true)
 $app = [Activator]::CreateInstance($appType)
-$session = [Activator]::CreateInstance($ws.GetType('PixelSession',$true))
+$session = [Activator]::CreateInstance($ws.GetType('SurfaceSession',$true))
 foreach ($name in 'Frame','Input','Pointer','Key','Labels') {
     $field = $session.GetType().GetField($name)
     $field.SetValue($session,$appType.GetMethod($name).CreateDelegate($field.FieldType,$app))
@@ -98,10 +98,10 @@ $session.Attach(320,200)
 Complete-Turn
 if ($session.Pixels.Length -ne 64000) { throw 'Resize failed' }
 $session.Detach()
-"PASS PSC pixel app, 12 quarter turns, pointer capture, cancel, key, detach, retained state and resize. Initial $initial"
+"PASS PSC surface app, 12 quarter turns, pointer capture, cancel, key, detach, retained state and resize. Initial $initial"
 $deckType = $ws.GetType('ControlDeck',$true)
 $deck = [Activator]::CreateInstance($deckType)
-$file = Join-Path ([IO.Path]::GetTempPath()) ('pixel-' + [Guid]::NewGuid().ToString('N') + '.controls')
+$file = Join-Path ([IO.Path]::GetTempPath()) ('surface-' + [Guid]::NewGuid().ToString('N') + '.controls')
 try {
     $deck.Open($file,5)
     $deck.Width = 1000; $deck.Height = 1500; $deck.Unit = 140

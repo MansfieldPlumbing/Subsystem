@@ -109,10 +109,11 @@ function global:Open-ConsoleTab([string]$Id) {
 function global:Update-TabFocus($Previous,$Current) {
     if ($Previous -eq $Current) { return }
     if ($Previous.App) { $Previous.App.Since=0; Stop-LooperTimer -Name Canvas }
-    if ($Previous.App.Pixel) {
-        $Previous.App.Pixel.Pointer.Invoke(3,-1,0,0,0)
+    if ($Previous.App.Surface) {
+        $Previous.App.Surface.Pointer.Invoke(3,-1,0,0,0)
         $Previous.App.State.Down=$false
-        $Previous.App.Pixel.Last=0
+        $Previous.App.Surface.Last=0
+        if ($Previous.App.StopAudio) { & $Previous.App.StopAudio $Previous.App.State }
     }
     foreach ($view in $Previous,$Current) {
         if (!$view.Pty -or !$view.Busy()) { continue }
@@ -159,7 +160,7 @@ function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string]
                 Add-TerminalTab $global:ConsoleTabs $Tool
                 Start-LooperTimer -Name Terminal -Milliseconds 25
             }
-            9 { Open-PixelTab $global:ConsoleTabs }
+            9 { Open-SurfaceTab $global:ConsoleTabs }
             7 { $global:ConsoleTabs.Select($Target) }
             8 { [void]$global:ConsoleTabs.MoveTab($Target.Id,$Gap) }
             default { $global:ConsoleTabs.Cycle($Action) }
@@ -432,7 +433,7 @@ function global:Open-AppMenu {
     }
     $new.Add(@{Text='Settings';Action=4;Shortcut='Ctrl+,'})
     $new.Add(@{Text='Workspace';Action=5;Data=$global:WorkspaceScript;Shortcut='Script'})
-    if ($tabs.Pixel) { $new.Add(@{Text=$tabs.Pixel.Labels.Invoke()[0];Action=9;Shortcut='App'}) }
+    if ($tabs.Surface) { $new.Add(@{Text=$tabs.Surface.Labels.Invoke()[0];Action=9;Shortcut='App'}) }
     foreach ($file in ($tabs.Apps($env:PWSH_USER_SCRIPTS) | Sort-Object Name)) {
         $canvas=$file.Name.EndsWith('.canvas.ps1',[StringComparison]::Ordinal)
         $caption=if ($canvas) { $file.Name.Substring(0,$file.Name.Length-11) } else { $file.BaseName }
@@ -1329,10 +1330,10 @@ catch {
     $global:ConsoleTabs.Active.Model.Write('Warning',"Default profile unavailable.`n")
 }
 if ($nativeError) { $global:ConsoleTabs.Active.Model.Write('Error', "Native processes unavailable: $nativeError`n") }
-if ($global:ConsoleTabs.Pixel) {
+if ($global:ConsoleTabs.Surface) {
     $shellTab = $global:ConsoleTabs.Active
-    Open-PixelTab $global:ConsoleTabs
-    if (!$global:ConsoleTabs.SelectPixel) { $global:ConsoleTabs.Select($shellTab) }
+    Open-SurfaceTab $global:ConsoleTabs
+    if (!$global:ConsoleTabs.SelectSurface) { $global:ConsoleTabs.Select($shellTab) }
 }
 if ($global:ConsoleTabs.Settings.FullPage) {
     $global:ConsoleTabs.OpenSettings()

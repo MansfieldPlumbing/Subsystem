@@ -11,6 +11,6 @@ Copy each generated script into the test app's `$env:PWSH_USER_SCRIPTS/Apps` dir
 - The generated Notepad.canvas.ps1 includes the PSC-compiled PowerPad document and lexer assembly. See tools/New-NotepadApp.ps1 for the source inputs and tools/Test-NotepadApp.ps1 for checks.
 - CanvasDemo.canvas.ps1 comes from scripts/CellCanvas.ps1 and scripts/probes/graphics/CanvasDemo.template.ps1 via tools/Test-GraphicsCanvas.ps1 -OutputPath. Choose a new output file.
 - [Clipping](../probes/graphics/Clipping.canvas.ps1) is already standalone.
-- [Cube](../graphics/Cube.ps1) is a PixelApp. Pass its source to setup.ps1 with -PixelAppPath at build time.
+- [Cube](../graphics/Cube.ps1) is a Surface. Pass its source to setup.ps1 with -SurfacePath at build time.
 
 Edit the templates and regenerate the scripts when changing an adapter. Only open scripts you trust. They run in the host process.

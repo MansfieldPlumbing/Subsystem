@@ -15,9 +15,10 @@ class CanvasTab : WorkspaceTab {
     [hashtable] $App
     [string] $Failure
     [void] Close() {
-        if ($this.App.Pixel) {
-            $this.App.Pixel.Pointer.Invoke(3,-1,0,0,0)
-            $this.App.Pixel.Detach()
+        if ($this.App.Surface) {
+            $this.App.Surface.Pointer.Invoke(3,-1,0,0,0)
+            $this.App.Surface.Detach()
+            if ($this.App.StopAudio) { & $this.App.StopAudio $this.App.State }
             Remove-CanvasPixels $this.App.State.Buffer
         }
         elseif ($this.App['Close'] -is [scriptblock]) {
@@ -28,17 +29,32 @@ class CanvasTab : WorkspaceTab {
     }
 }
 
-function Open-PixelTab([ConsoleTabs] $Tabs) {
-    $session=$Tabs.Pixel
-    if (!$session) { throw 'No packaged pixel application' }
+function Close-SurfaceAudio($State) {
+    $output=$State.Audio
+    $State.Audio=$null
+    $State.AudioOffset=0
+    $State.AudioFrames=0
+    if ($output) {
+        try {
+            Write-AndroidLog ("SURFACE audio closing written={0} read={1} xruns={2}" -f $output.FramesWritten(),$output.FramesRead(),$output.XRunCount())
+        } finally { $output.Dispose() }
+    }
+}
+function Open-SurfaceTab([ConsoleTabs] $Tabs) {
+    $session=$Tabs.Surface
+    if (!$session) { throw 'No packaged surface application' }
     foreach ($item in $Tabs.Items) {
-        if ($item -is [CanvasTab] -and $item.App.Pixel -eq $session) { $Tabs.Select($item); return }
+        if ($item -is [CanvasTab] -and $item.App.Surface -eq $session) { $Tabs.Select($item); return }
     }
     $view=[CanvasTab]::new()
     $view.Caption=$session.Labels.Invoke()[0]
     $view.App=@{
-        Pixel=$session
-        State=@{Session=$session;Buffer=@{};Scale=0.0;Animating=$false;Down=$false}
+        Surface=$session
+        State=@{Session=$session;Buffer=@{};Scale=0.0;Animating=$false;Down=$false;Audio=$null;AudioSamples=$null;AudioOffset=0;AudioFrames=0;AudioFailed=$false}
+        StopAudio={
+            param($state)
+            Close-SurfaceAudio $state
+        }
         Draw={
             param($state,$canvas,$width,$height)
             $side=[Math]::Min([double]$width,[double]$height)
@@ -46,6 +62,37 @@ function Open-PixelTab([ConsoleTabs] $Tabs) {
             $state.Left=($width-$side)*0.5
             $state.Top=($height-$side)*0.5
             $state.Animating=$state.Session.Draw([Diagnostics.Stopwatch]::GetTimestamp())
+            if ($state.Session.ReadAudioPcm16 -and !$state.AudioFailed) {
+                try {
+                    if (!$state.Animating) {
+                        Close-SurfaceAudio $state
+                    } else {
+                        if (!$state.Audio) {
+                            if (!$state.AudioSamples) { $state.AudioSamples=[int16[]]::new(4096) }
+                            $state.Audio=New-AudioOutput -Channels 2 -Format Pcm16 -SampleRate 44100 -CapacityFrames 4096 -Usage 14
+                            if ($state.Audio.Rate -ne 44100) { throw 'Surface requires 44100 Hz output.' }
+                            Write-AndroidLog ("SURFACE audio negotiated rate={0} channels={1} format={2}" -f $state.Audio.Rate,$state.Audio.Channels,$state.Audio.Format)
+                        }
+                        # Preserve the unwritten part of each interleaved frame batch.
+                        if ($state.AudioOffset -eq $state.AudioFrames) {
+                            $state.AudioOffset=0
+                            $state.AudioFrames=$state.Session.ReadAudioPcm16.Invoke($state.AudioSamples,2048)
+                            if ($state.AudioFrames -lt 0 -or $state.AudioFrames -gt 2048) { throw 'Surface returned an invalid audio frame count.' }
+                        }
+                        if ($state.AudioFrames -gt $state.AudioOffset) {
+                            $remaining=$state.AudioFrames-$state.AudioOffset
+                            $written=$state.Audio.Write($state.AudioSamples,$state.AudioOffset,$remaining)
+                            if ($written -lt 0 -or $written -gt $remaining) { throw "AAudio write returned $written" }
+                            $state.AudioOffset+=$written
+                        }
+                    }
+                } catch {
+                    $reason=$_.Exception.Message
+                    $state.AudioFailed=$true
+                    try { Close-SurfaceAudio $state } catch { Write-AndroidLog 'Surface audio disposal failed' }
+                    Write-AndroidLog ('Surface audio unavailable: '+$reason)
+                }
+            }
             Move-CanvasOrigin $canvas $state.Left $state.Top
             Add-CanvasPixels $canvas $state.Buffer $state.Session.Pixels $state.Session.Width $state.Scale
         }
@@ -306,5 +353,5 @@ function Receive-ConsoleSubmission {
     $true
 }
 
-Export-ModuleMember -Function Open-PixelTab, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
+Export-ModuleMember -Function Open-SurfaceTab, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
     Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission

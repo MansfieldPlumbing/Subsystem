@@ -228,7 +228,7 @@ class CubeFace {
     }
 }
 
-class PixelApp {
+class Surface {
     [RubiksCubie[]] $Cubies = [RubiksCubie[]]::new(27)
     [RubiksVec3[]] $Vertices
     [CubeFace[]] $Faces = [CubeFace[]]::new(162)
@@ -244,7 +244,7 @@ class PixelApp {
     [double] $Yaw
     [bool] $Spin
 
-    PixelApp() {
+    Surface() {
         $this.Light = [RubiksVec3]::new(-0.5,0.8,0.5).Normalize()
         $half = 0.48
         $this.Vertices = [RubiksVec3[]]@(

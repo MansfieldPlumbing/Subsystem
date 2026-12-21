@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 Import-Module "$PSScriptRoot/../modules/GraphicsBindings.psm1" -Force
 $api=& $PscPath -Mode Api
 $surfaceType=Get-PscGraphicsType $api "$PSScriptRoot/../scripts/graphics/DrawingSurface.ps1" DrawingSurface
-$app=[Activator]::CreateInstance((Get-PscGraphicsType $api $Source PixelApp))
+$app=[Activator]::CreateInstance((Get-PscGraphicsType $api $Source Surface))
 $pad=[Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $PowerPadPath).ProviderPath)
 $windowType=$pad.GetType('PowerPadWindow',$true)
 $renderer=$pad.GetType('PowerPadGraphics',$true)

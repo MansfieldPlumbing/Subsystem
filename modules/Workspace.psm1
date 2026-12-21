@@ -269,10 +269,10 @@ class TabStrip {
 }
 
 class ConsoleTabs : TabStrip {
-    # Optional typed PixelSession from the pre-runspace presenter. Kept
+    # Optional typed SurfaceSession from the pre-runspace presenter. Kept
     # opaque here so the plain console build can omit the graphics types.
-    [object] $Pixel
-    [bool] $SelectPixel
+    [object] $Surface
+    [bool] $SelectSurface
     [SettingsTab] $Settings = [SettingsTab]::new()
 
     # The host lays out one pixel surface. A terminal chooses its own cell
@@ -447,12 +447,13 @@ class ControlDeck {
 
 # One application instance can outlive many presenters. These delegates bind
 # the exact PSC-emitted methods once. No event requires a name lookup in SMA.
-class PixelSession {
+class SurfaceSession {
     [Action[int,int,double,double,long]] $Pointer
     [Func[int,int,int,bool]] $Key
     [Func[string[]]] $Labels
     [Action[int]] $Input
     [Func[int[],int,int,double,bool]] $Frame
+    [Func[int16[],int,int]] $ReadAudioPcm16
     [int[]] $Pixels
     [int] $Width
     [int] $Height
@@ -599,9 +600,9 @@ class AndroidSettings {
             }
             elseif ($command -eq 8 -or $command -eq 26 -or $command -eq 27) {
                 $panel.Workspace.Settings.FullPage = $command -eq 27
-                $panel.Workspace.SelectPixel = $command -eq 26
+                $panel.Workspace.SelectSurface = $command -eq 26
                 $panel.Report('WORKSPACE requested PowerShell')
-                $panel.Workspace.Pixel = $panel.App
+                $panel.Workspace.Surface = $panel.App
                 $panel.Dismiss()
                 $table = [Runtime.InteropServices.Marshal]::ReadIntPtr($panel.Activity)
                 [Runtime.InteropServices.Marshal]::WriteIntPtr($table,40,[IntPtr]::Zero)
@@ -624,7 +625,7 @@ class AndroidSettings {
 
     [Func[IntPtr,IntPtr,IntPtr,byte]] $IsSameObject
 
-    [PixelSession] $App
+    [SurfaceSession] $App
     [IntPtr] $Image
     [IntPtr] $Bitmap
     [IntPtr] $Colors
@@ -809,7 +810,7 @@ class AndroidSettings {
             $panel.RequestFrame()
             return 1
         }
-        catch { $panel.Log.Invoke('Pixel key failed ' + $_.Exception.Message); return 0 }
+        catch { $panel.Log.Invoke('Surface key failed ' + $_.Exception.Message); return 0 }
     }
 
     [int] ReadInt([IntPtr] $Receiver,[IntPtr] $Method) {
@@ -862,7 +863,7 @@ class AndroidSettings {
             $panel.RequestFrame()
             return 1
         }
-        catch { $panel.Log.Invoke('Pixel touch failed ' + $_.Exception.Message); return 0 }
+        catch { $panel.Log.Invoke('Surface touch failed ' + $_.Exception.Message); return 0 }
     }
 
     [void] AttachImage([IntPtr] $Parent) {
@@ -968,9 +969,9 @@ class AndroidSettings {
             $panel.CallVoidMethodA.Invoke($ThreadEnv,$panel.Image,$panel.Redraw,[IntPtr]::Zero)
             $panel.Check('invalidate')
             if ($more) { $panel.RequestFrame() }
-            else { $panel.Report('PIXELS idle at frame ' + $session.Count.ToString()) }
+            else { $panel.Report('SURFACE idle at frame ' + $session.Count.ToString()) }
         }
-        catch { $panel.Log.Invoke('Pixel frame failed ' + $_.Exception.Message) }
+        catch { $panel.Log.Invoke('Surface frame failed ' + $_.Exception.Message) }
     }
 
     [void] PresentApp() {
@@ -1021,7 +1022,7 @@ class AndroidSettings {
         $this.Set($dialogRef,'show','()V',[IntPtr]::Zero)
         $this.Expand($dialogRef)
         $this.RequestFrame()
-        $this.Report('PIXELS attached')
+        $this.Report('SURFACE attached')
     }
 
     [void] Check([string] $Step) {

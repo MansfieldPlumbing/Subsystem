@@ -199,12 +199,12 @@ if ($b.Pty.Log -cne "`e[O" -or $a.Pty.Log -cne "`e[I") { throw 'Incorrect focus 
     'PASS strict Canvas first frame, bitmap reuse and idempotent release'
 }
 
-# The compiled suite stages the same PixelApp.dll as the Android builder.
-$pixelPath = Join-Path $PSScriptRoot '../Pwsh.PixelApp.dll'
-if (Test-Path $pixelPath) {
-    $type=[Reflection.Assembly]::LoadFrom((Resolve-Path $pixelPath).ProviderPath).GetType('PixelApp',$true)
+# The compiled suite stages the same Surface.dll as the Android builder.
+$surfacePath = Join-Path $PSScriptRoot '../Pwsh.Surface.dll'
+if (Test-Path $surfacePath) {
+    $type=[Reflection.Assembly]::LoadFrom((Resolve-Path $surfacePath).ProviderPath).GetType('Surface',$true)
     $app=[Activator]::CreateInstance($type)
-    $session=[Activator]::CreateInstance($tabs.GetType().Assembly.GetType('PixelSession',$true))
+    $session=[Activator]::CreateInstance($tabs.GetType().Assembly.GetType('SurfaceSession',$true))
     foreach ($name in 'Frame','Input','Pointer','Key','Labels') {
         $field=$session.GetType().GetField($name)
         $field.SetValue($session,$type.GetMethod($name).CreateDelegate($field.FieldType,$app))
@@ -217,8 +217,8 @@ if (Test-Path $pixelPath) {
         $buffer.Drawn=$true
     }
     function global:Remove-CanvasPixels($buffer) { $buffer.Released=$true }
-    $tabs.Pixel=$session
-    Open-PixelTab $tabs
+    $tabs.Surface=$session
+    Open-SurfaceTab $tabs
     $view=$tabs.Active
     $state=$view.App.State
     & $view.App.Draw $state 1 1024 1524
@@ -229,10 +229,10 @@ if (Test-Path $pixelPath) {
     if (!$app.Held) { throw 'Tab failed to capture slice' }
     Switch-ConsoleTab -1
     if ($app.Held -or $state.Down) { throw 'Pointer survived deactivation' }
-    Open-PixelTab $tabs
+    Open-SurfaceTab $tabs
     if ($tabs.Active -ne $view -or $tabs.Items.Count -ne 3) { throw 'Reopen duplicated tab' }
     if (!$tabs.Close() -or !$state.Buffer.Released -or $session.Pixels) { throw 'Leaked tab resources' }
-    Open-PixelTab $tabs
-    if ($tabs.Active -eq $view -or $tabs.Active.App.Pixel -ne $session) { throw 'Reopen lost session' }
+    Open-SurfaceTab $tabs
+    if ($tabs.Active -eq $view -or $tabs.Active.App.Surface -ne $session) { throw 'Reopen lost session' }
     'PASS compiled app tab, input projection, focus cancellation, resource release and reopen'
 }

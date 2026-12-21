@@ -169,15 +169,15 @@ explicitly. Settings-first currently starts SMA when PowerShell is requested.
 ## PSC graphical applications on ARM64
 
 Use PowerShell 7.7 with the usual signed ConsoleHost build and add
-`-PscPath C:/dev/psc/PSC.ps1 -PixelAppPath ./scripts/graphics/Cube.ps1`.
+`-PscPath C:/dev/psc/PSC.ps1 -SurfacePath ./scripts/graphics/Cube.ps1`.
 The input is trusted build-time PowerShell source. The builder selects
-declarations, compiles them deterministically, and places Pwsh.PixelApp.dll
+declarations, compiles them deterministically, and places Pwsh.Surface.dll
 in the assembly store. It does not execute a script to obtain a frame.
 The application and the workspace each reference only CoreLib. The managed
 activity host binds CLI methods once with typed delegates. Android runs
 the resulting IL on CoreCLR. The host still includes the PowerShell provider.
 
-A public PixelApp class supplies a parameterless constructor and these methods.
+A public Surface class supplies a parameterless constructor and these methods.
 
 | Member | Meaning |
 | --- | --- |
@@ -186,15 +186,22 @@ A public PixelApp class supplies a parameterless constructor and these methods.
 | `[void] Pointer([int] $Phase,[int] $Id,[double] $X,[double] $Y,[long] $TimeMs)` | Android masked action, stable pointer ID, logical pixel position and device event time |
 | `[bool] Key([int] $Code,[int] $Action,[int] $Meta)` | Receive a key and return whether it was consumed |
 | `[bool] Frame([int[]] $Pixels,[int] $Width,[int] $Height,[double] $Seconds)` | Fill the borrowed row-major ARGB buffer and request another frame only if needed |
+| Optional `[int] ReadAudioPcm16([int16[]] $Samples,[int] $MaxFrames)` | Drain up to MaxFrames of interleaved stereo PCM16 at 44100 Hz and return the number of frames supplied |
 
-The application owns state across presentation changes. PixelSession owns
+The application owns state across presentation changes. SurfaceSession owns
 the buffer. The Android presenter holds a bitmap, one integer array and the
 image view until it detaches. It uses the activity thread, one pending
 postOnAnimation callback, and a short pin for pixel transfer. No worker,
 runspace, network access or external assets are required by the sample.
-Open in tab hands the existing PixelSession to the console and selects
+Open in tab hands the existing SurfaceSession to the console and selects
 its Canvas tab. Workspace → Open PowerShell makes the same handoff and
 selects the shell. The console loads SMA. The application remains compiled.
+The Canvas tab binds the optional audio operation to an independently owned
+AAudio stream, carries partial writes forward by frame offset, and disposes
+the stream on focus loss or an inactive frame. The initial Settings-first
+presenter is silent. Test-SurfaceAudio exercises partial writes and disposal.
+A distinct local package can be built with `-DiagnosticPackageName` alongside
+`-SideBySide -Debuggable` and the explicit diagnostic signing identity.
 Select the app title in the dropdown to reopen a closed view. One packaged
 app instance owns its state for the process lifetime. Closing its tab
 releases the Android bitmap and transfer array. The Canvas adapter centers
@@ -204,7 +211,7 @@ controls currently belong to the initial presentation.
 
 The native host sets DF_1_NODELETE and checks its process-local entry
 delegate before initializing CoreCLR. A warm activity receives a fresh
-presenter, JNI references and PixelSession around the retained app. The
+presenter, JNI references and SurfaceSession around the retained app. The
 previous pre-runspace presenter releases its references even when the new
 activity arrives first. Run tools/Test-NativeRecreation.ps1 to check the
 emitted branches on all three architectures. These changes do not restore
@@ -233,7 +240,7 @@ the app assembly's module ID, so replacing the app can reset the layout.
 
 The scanner interpolates reciprocal depth per pixel. The winning face also
 owns hit testing. Test-CubeVisibility independently computes triangle depth
-at sampled pixel centers. Test-PscPixels exercises this during rear turns,
+at sampled pixel centers. Test-PscSurface exercises this during rear turns,
 including a deliberately damaged frame.
 
 Run a trusted app directly from source on the development host with
@@ -243,7 +250,7 @@ skipping top-level script statements. The driver reports frame digests.
 An optional -Inspect script block receives app, pixels, time and action.
 
 ```powershell
-./tools/Invoke-PixelGesture.ps1 -PscPath C:/dev/psc/PSC.ps1 -Events @(
+./tools/Invoke-SurfaceGesture.ps1 -PscPath C:/dev/psc/PSC.ps1 -Events @(
     @(0,'down',260,90), @(80,'move',335,90), @(1080,'hold'),
     @(1200,'move',271,90), @(1220,'up',271,90), @(1600,'hold')
 )
@@ -270,7 +277,7 @@ $paths = @{
 ```
 
 Get-PscGraphicsType uses PSC OpenDocument and LowerDeclarations. Both
-DrawingSurface and PixelApp lower independently. Get-GraphicsBindings
+DrawingSurface and Surface lower independently. Get-GraphicsBindings
 returns the executable mapping. New-DrawingSurface attaches its operations
 to the typed fields. The PowerShell driver and callbacks need a runspace.
 This is a CLI delegate realization. STS binding selection remains future work.
@@ -339,7 +346,7 @@ The first OnePlus test APK (SHA-256
 reported SMA absent before and after a swipe and an R key press. The
 last frame before Workspace was 84. The same state was visible at frame
 85 after reopening. The activity also resumed during Spin. On the host
-Test-PscWorkspace runs Test-PscPixels against the packaged assemblies.
+Test-PscWorkspace runs Test-PscSurface against the packaged assemblies.
 
 ## Names
 
