@@ -172,7 +172,11 @@ $s.Draw={
         $a=$start+$s.Left
         $length=[Math]::Min($cols,$n-$s.Left)
         $from=[Math]::Max($sel,$a);$until=[Math]::Min($endSel,$a+$length)
-        if ($until -gt $from) { Add-CanvasRect $canvas ($x0+($from-$a)*$cw) $y ($x0+($until-$a)*$cw) ($y+$lh) 0xff264f78 }
+        if ($until -gt $from) {
+            $left=$x0+(Measure-CanvasText ($d.GetText($a,$from-$a)) -Size $font)
+            $right=$x0+(Measure-CanvasText ($d.GetText($a,$until-$a)) -Size $font)
+            Add-CanvasRect $canvas $left $y $right ($y+$lh) 0xff264f78
+        }
         if ($length -gt 0) {
             $at=$a
             if ($s.Syntax) {
@@ -181,15 +185,22 @@ $s.Draw={
                     $e=[Math]::Min($a+$length,$start+$span.Start+$span.Length)
                     $color=$s.Palette[[string]$span.Kind]
                     if (!$color -or $e -le $b) {continue}
-                    if ($b -gt $at) { Add-CanvasText $canvas ($d.GetText($at,$b-$at)) ($x0+($at-$a)*$cw) $baseline $font $white }
-                    Add-CanvasText $canvas ($d.GetText($b,$e-$b)) ($x0+($b-$a)*$cw) $baseline $font $color
+                    if ($b -gt $at) {
+                        $prefix=Measure-CanvasText ($d.GetText($a,$at-$a)) -Size $font
+                        Add-CanvasText $canvas ($d.GetText($at,$b-$at)) ($x0+$prefix) $baseline $font $white
+                    }
+                    $prefix=Measure-CanvasText ($d.GetText($a,$b-$a)) -Size $font
+                    Add-CanvasText $canvas ($d.GetText($b,$e-$b)) ($x0+$prefix) $baseline $font $color
                     $at=$e
                 }
             }
-            if ($at -lt $a+$length) { Add-CanvasText $canvas ($d.GetText($at,$a+$length-$at)) ($x0+($at-$a)*$cw) $baseline $font $white }
+            if ($at -lt $a+$length) {
+                $prefix=Measure-CanvasText ($d.GetText($a,$at-$a)) -Size $font
+                Add-CanvasText $canvas ($d.GetText($at,$a+$length-$at)) ($x0+$prefix) $baseline $font $white
+            }
         }
-        if ($i -eq $line -and $col -ge $s.Left) {
-            $cx=$x0+($col-$s.Left)*$cw
+        if ($i -eq $line -and $col -ge $s.Left -and $col-$s.Left -le $length) {
+            $cx=$x0+(Measure-CanvasText ($d.GetText($a,$col-$s.Left)) -Size $font)
             Add-CanvasRect $canvas $cx $y ($cx+3) ($y+$lh) $accent
         }
     }

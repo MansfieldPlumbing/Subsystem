@@ -5,10 +5,15 @@ $dir=[IO.Directory]::CreateTempSubdirectory('notepad-tests-')
 $old=$env:PWSH_USER_SCRIPTS
 $env:PWSH_USER_SCRIPTS=$dir.FullName
 function Show-SoftKeyboard {}
-function Add-CanvasRect {}
+function Add-CanvasRect($canvas,$left,$top,$right,$bottom,$color) {
+    if ($color -eq 0xff264f78) { $script:selectionWidth=$right-$left }
+}
 function Add-CanvasRoundRect {}
 function Add-CanvasText($c,$text,$x,$y,$size,$color) { $colors.Add($color) }
-function Measure-CanvasText($text,$size) { $size*0.6 }
+function Measure-CanvasText($text,$size) {
+    if ($text -ceq 'M') { return $size*0.9 }
+    return $text.Length*$size*0.6
+}
 $colors=[Collections.Generic.List[int]]::new()
 try {
     $app=& $AppPath
@@ -48,6 +53,9 @@ try {
     Type-Note 'alpha'
     $null=& $app.Input $s @{Type='key';KeyCode=66;Unicode=0} 0 0
     if ($s.Anchor -ne 0 -or $s.Pos -ne 5 -or $s.Doc.GetText($s.Anchor,5) -cne 'alpha') { throw 'Find across original and added pieces' }
+    Draw-Note
+    $expectedWidth=Measure-CanvasText 'alpha' -Size ([float]($s.Unit*0.335*$s.Zoom/100))
+    if ([Math]::Abs($script:selectionWidth-$expectedWidth) -gt 0.01) { throw 'Selection extent disagrees with text advances' }
     & $s.Action $s Find 'alpha'
     if ($s.Anchor -ne 6 -or $s.Pos -ne 11) { throw 'Case-insensitive next match' }
     & $s.Action $s Find 'alpha'
