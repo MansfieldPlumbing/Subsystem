@@ -565,10 +565,14 @@ function Remove-CanvasPixels($Buffer) {
     }
 }
 
-function Add-CanvasPixels([IntPtr] $Canvas,$Buffer,[int[]] $Pixels,[int] $Side,[float] $Scale) {
-    if ($Side -le 0 -or $Side -gt 2048 -or $Pixels.Length -ne $Side*$Side -or $Scale -le 0) { throw 'Invalid pixel surface' }
+function Add-CanvasPixels([IntPtr] $Canvas,$Buffer,[int[]] $Pixels,[Alias('Width')][int] $Side,[float] $Scale,[int] $Height=$Side) {
+    if ($Side -le 0 -or $Side -gt 2048 -or $Height -le 0 -or $Height -gt 2048 -or
+        $Pixels.Length -ne $Side*$Height -or ![float]::IsFinite($Scale) -or $Scale -le 0) { throw 'Invalid pixel surface' }
     $j=$script:Jni
     $envRef=$script:JniEnv
+    if ($Buffer['Bitmap'] -and ($Buffer['Side'] -ne $Side -or $Buffer['Height'] -ne $Height)) {
+        Remove-CanvasPixels $Buffer
+    }
     if (!$Buffer['Bitmap'] -or $Buffer.Bitmap -eq [IntPtr]::Zero) {
         $type=$configType=$config=$bitmap=$array=$canvasType=[IntPtr]::Zero
         try {
@@ -579,7 +583,7 @@ function Add-CanvasPixels([IntPtr] $Canvas,$Buffer,[int[]] $Pixels,[int] $Side,[
             $config=$j.GetStaticObjectField.Invoke($envRef,$configType,$field)
             Assert-NoJavaException 'ARGB_8888'
             $create=Get-JavaMethod $type 'createBitmap' '(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;' -Static
-            $bitmap=Invoke-JavaCall $j.CallStaticObjectMethodA $type $create @($Side,$Side,$config)
+            $bitmap=Invoke-JavaCall $j.CallStaticObjectMethodA $type $create @($Side,$Height,$config)
             Invoke-JavaCall $j.CallVoidMethodA $bitmap (Get-JavaMethod $type 'setDensity' '(I)V') @([int]0)
             $newArray=Get-JniFunction NewIntArray ([IntPtr]) @([int])
             $array=$newArray.Invoke($envRef,$Pixels.Length)
@@ -589,6 +593,7 @@ function Add-CanvasPixels([IntPtr] $Canvas,$Buffer,[int[]] $Pixels,[int] $Side,[
             $Buffer.Draw=Get-JavaMethod $canvasType 'drawBitmap' '(Landroid/graphics/Bitmap;FFLandroid/graphics/Paint;)V'
             $Buffer.Scale=Get-JavaMethod $canvasType 'scale' '(FF)V'
             $Buffer.Side=$Side
+            $Buffer.Height=$Height
             $Buffer.Colors=$j.NewGlobalRef.Invoke($envRef,$array)
             Assert-NoJavaException 'Retain colors'
             $Buffer.Bitmap=$j.NewGlobalRef.Invoke($envRef,$bitmap)
@@ -603,12 +608,11 @@ function Add-CanvasPixels([IntPtr] $Canvas,$Buffer,[int[]] $Pixels,[int] $Side,[
             }
         }
     }
-    if ($Side -ne $Buffer.Side) { throw 'Detach before resizing the logical frame' }
     $pin=[Runtime.InteropServices.GCHandle]::Alloc($Pixels,[Runtime.InteropServices.GCHandleType]::Pinned)
     try { $Buffer.Copy.Invoke($envRef,$Buffer.Colors,0,$Pixels.Length,$pin.AddrOfPinnedObject()) }
     finally { $pin.Free() }
     Assert-NoJavaException 'Copy pixels'
-    Invoke-JavaCall $j.CallVoidMethodA $Buffer.Bitmap $Buffer.Update @($Buffer.Colors,0,$Side,0,0,$Side,$Side)
+    Invoke-JavaCall $j.CallVoidMethodA $Buffer.Bitmap $Buffer.Update @($Buffer.Colors,0,$Side,0,0,$Side,$Height)
     Invoke-JavaCall $j.CallVoidMethodA $Canvas $Buffer.Scale @($Scale,$Scale)
     Invoke-JavaCall $j.CallVoidMethodA $Canvas $Buffer.Draw @($Buffer.Bitmap,[float]0,[float]0,[IntPtr]::Zero)
 }

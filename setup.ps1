@@ -7805,6 +7805,7 @@ function Get-StartupScriptAssets {
     $files.Add((Join-Path $root 'modules/WorkspaceProfiles.psm1'))
     if (!$PscPath) { $files.Add((Join-Path $root 'modules/Workspace.psm1')) }
     $files.Add((Join-Path $root 'modules/AndroidCanvas.psm1'))
+    $files.Add((Join-Path $root 'modules/GraphicsBindings.psm1'))
     if ($NativeExecutable) { $files.Add((Join-Path $root 'modules/ConsoleNative.psm1')) }
     # Bundles shipped in the APK, until the setup.ps1 bundle option (ROADMAP O4)
     # selects them. Adb is PC tooling: its WinUSB transport is Windows-only.

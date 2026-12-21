@@ -6,7 +6,9 @@ function Get-GraphicsBindings {
         [Parameter(Mandatory,ParameterSetName='PowerPad')] $PowerPad,
         [Parameter(Mandatory,ParameterSetName='Android')] [IntPtr] $Canvas,
         [Parameter(Mandatory,ParameterSetName='Android')] [single] $Density,
-        [Parameter(Mandatory,ParameterSetName='Android')] [System.Management.Automation.PSModuleInfo] $AndroidCanvas
+        [Parameter(Mandatory,ParameterSetName='Android')] [System.Management.Automation.PSModuleInfo] $AndroidCanvas,
+        # Owned by the attached presenter and released with Remove-CanvasPixels.
+        [Parameter(ParameterSetName='Android')] [Collections.IDictionary] $PixelBuffer
     )
     if ($PSCmdlet.ParameterSetName -eq 'PowerPad') {
         $type = $PowerPad.GetType()
@@ -64,7 +66,7 @@ function Get-GraphicsBindings {
     $intersect = $commands['Set-CanvasClip']
     $restore = $commands['Restore-CanvasState']
     if (!$rect -or !$round -or !$save -or !$intersect -or !$restore) { throw 'Incomplete Android Canvas bindings' }
-    return [ordered]@{
+    $bindings = [ordered]@{
         Paint = {
             param($x,$y,$w,$h,$argb,$radius)
             $left = $x*$Density
@@ -83,6 +85,14 @@ function Get-GraphicsBindings {
         }.GetNewClosure()
         Pop = { param($token) & $restore $Canvas $token }.GetNewClosure()
     }
+    $upload = $commands['Add-CanvasPixels']
+    if ($null -ne $PixelBuffer -and $upload) {
+        $bindings.Upload = {
+            param($pixels,$width,$height)
+            & $upload $Canvas $PixelBuffer $pixels $width $Density -Height $height
+        }.GetNewClosure()
+    }
+    return $bindings
 }
 
 function New-DrawingSurface {
