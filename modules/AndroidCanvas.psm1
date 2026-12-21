@@ -1110,7 +1110,18 @@ class AndroidAudioOutput : IDisposable {
 
     [int] Pause() { return $this.Fn.Pause.Invoke($this.LiveStream()) }
     [int] Resume() { return $this.Fn.Start.Invoke($this.LiveStream()) }
-    [int] State() { return $this.Fn.State.Invoke($this.LiveStream()) }
+    [int] State() {
+        # getState alone returns the client cache. Poll with UNKNOWN (1) and
+        # a zero timeout to observe asynchronous server-side transitions.
+        $nativeStream=$this.LiveStream()
+        $next=[Runtime.InteropServices.Marshal]::AllocHGlobal(4)
+        try {
+            $result=$this.Fn.WaitForState.Invoke($nativeStream,1,$next,[long]0)
+            if ($result -ne 0) { throw "AAudioStream_waitForStateChange rc=$result" }
+            return [Runtime.InteropServices.Marshal]::ReadInt32($next)
+        }
+        finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($next) }
+    }
     [long] FramesWritten() { return $this.Fn.FramesWritten.Invoke($this.LiveStream()) }
     [long] FramesRead() { return $this.Fn.FramesRead.Invoke($this.LiveStream()) }
     [int] XRunCount() { return $this.Fn.XRunCount.Invoke($this.LiveStream()) }
@@ -1159,7 +1170,7 @@ function New-AudioOutput {
         @('Channels', 'AAudioStream_getChannelCount', [int], @($I)),
         @('Format', 'AAudioStream_getFormat', [int], @($I)),
         @('Capacity', 'AAudioStream_getBufferCapacityInFrames', [int], @($I)),
-        @('State', 'AAudioStream_getState', [int], @($I)),
+        @('WaitForState', 'AAudioStream_waitForStateChange', [int], @($I,[int],$I,[long])),
         @('FramesWritten', 'AAudioStream_getFramesWritten', [long], @($I)),
         @('FramesRead', 'AAudioStream_getFramesRead', [long], @($I)),
         @('XRunCount', 'AAudioStream_getXRunCount', [int], @($I)),

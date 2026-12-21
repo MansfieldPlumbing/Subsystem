@@ -34,7 +34,13 @@ Import-Module $module
             'AAudioStream_getChannelCount' { return [Func[IntPtr,int]]{ $script:audioTest.Channels } }
             'AAudioStream_getFormat' { return [Func[IntPtr,int]]{ if ($script:audioTest.ForceFormat) {2} else {$script:audioTest.Format} } }
             'AAudioStream_getBufferCapacityInFrames' { return [Func[IntPtr,int]]{ $script:audioTest.Capacity } }
-            'AAudioStream_getState' { return [Func[IntPtr,int]]{4} }
+            'AAudioStream_waitForStateChange' {
+                return [Func[IntPtr,int,IntPtr,long,int]]{
+                    param($stream,$inputState,$next,$timeout)
+                    if ($stream -ne 202 -or $inputState -ne 1 -or $timeout -ne 0) { throw 'Incorrect state refresh' }
+                    [Runtime.InteropServices.Marshal]::WriteInt32($next,4);0
+                }
+            }
             'AAudioStream_getDeviceId' { return [Func[IntPtr,int]]{7} }
             'AAudioStream_getXRunCount' { return [Func[IntPtr,int]]{1} }
             'AAudioStream_getFramesWritten' { return [Func[IntPtr,long]]{ $script:audioTest.Written } }
@@ -71,7 +77,7 @@ foreach ($bad in @(@([int16[]]@(1,2,3),0,1),@([float[]]@(1,2),0,1),@($samples,3,
     try { $null=$output.Write($bad[0],$bad[1],$bad[2]); throw 'Invalid audio admitted' }
     catch { if ($_.Exception.GetBaseException().Message -eq 'Invalid audio admitted') { throw } }
 }
-if ($output.Pause() -or $output.Resume() -or $output.FramesWritten() -ne 4 -or $output.FramesRead() -ne 3 -or $output.XRunCount() -ne 1 -or $output.DeviceId() -ne 7) { throw 'Stream controls or counters' }
+if ($output.Pause() -or $output.Resume() -or $output.State() -ne 4 -or $output.FramesWritten() -ne 4 -or $output.FramesRead() -ne 3 -or $output.XRunCount() -ne 1 -or $output.DeviceId() -ne 7) { throw 'Stream controls or counters' }
 $output.Dispose();$output.Dispose()
 try { $null=$output.Pause(); throw 'Disposed stream used' }
 catch { if ($_.Exception.GetBaseException().Message -ne 'Audio output has been disposed.') { throw } }

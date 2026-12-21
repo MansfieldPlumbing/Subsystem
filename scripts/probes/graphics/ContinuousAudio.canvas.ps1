@@ -51,7 +51,11 @@
             elseif ($s.Phase -eq 'Paused' -and [Diagnostics.Stopwatch]::GetElapsedTime($s.Since).TotalMilliseconds -ge 200) {
                 Write-AndroidLog ("SOL AUDIO paused framesReadBefore={0} framesReadAfter={1}" -f $s.PauseRead,$s.Audio.FramesRead())
                 if ($s.Audio.Resume() -ne 0) { throw 'AAudio resume failed' }
-                $s.Phase='Feed'
+                $s.Phase='Resuming';$s.Since=[Diagnostics.Stopwatch]::GetTimestamp()
+            }
+            elseif ($s.Phase -eq 'Resuming') {
+                if ($s.Audio.State() -eq 4) { $s.Phase='Feed' }
+                elseif ([Diagnostics.Stopwatch]::GetElapsedTime($s.Since).TotalSeconds -gt 2) { throw 'AAudio resume state timeout' }
             }
             elseif ($s.Phase -eq 'Underflow' -and [Diagnostics.Stopwatch]::GetElapsedTime($s.Since).TotalMilliseconds -ge 250) {
                 Write-AndroidLog ("SOL AUDIO intentional feed gap xrunsBefore={0} xrunsAfter={1}" -f $s.BeforeGap,$s.Audio.XRunCount())
