@@ -7865,16 +7865,17 @@ function Get-StartupScriptAssets {
     $files = [System.Collections.Generic.List[string]]::new()
     $files.Add((Join-Path $root 'scripts/console/Start-Console.ps1'))
     $files.Add((Join-Path $root 'scripts/console/Workspace.ps1'))
+    $files.Add((Join-Path $root 'scripts/console/ShellFunctions.ps1'))
     $files.Add((Join-Path $root 'modules/Console.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleSession.psm1'))
     $files.Add((Join-Path $root 'modules/WorkspaceProfiles.psm1'))
     if (!$PscPath) { $files.Add((Join-Path $root 'modules/Workspace.psm1')) }
     $files.Add((Join-Path $root 'modules/AndroidCanvas.psm1'))
     $files.Add((Join-Path $root 'modules/GraphicsBindings.psm1'))
-    if ($NativeExecutable) { $files.Add((Join-Path $root 'modules/ConsoleNative.psm1')) }
+    $files.Add((Join-Path $root 'modules/ConsoleNative.psm1'))
     # Bundles shipped in the APK, until the setup.ps1 bundle option (ROADMAP O4)
     # selects them. Adb is PC tooling: its WinUSB transport is Windows-only.
-    $shippedBundles = @('Parsers')
+    $shippedBundles = @('Parsers','Android')
     foreach ($bundle in Get-ChildItem -LiteralPath (Join-Path $root 'scripts/commands') -Directory -ErrorAction SilentlyContinue | Where-Object Name -in $shippedBundles | Sort-Object Name) {
         foreach ($file in Get-ChildItem -LiteralPath $bundle.FullName -File -Filter '*.ps1' | Sort-Object Name) { $files.Add($file.FullName) }
     }

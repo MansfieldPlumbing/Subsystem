@@ -1,0 +1,67 @@
+# Shell conveniences acquired from Subsystem-Research's alias table and shell-functions.ps1.
+# The canonical PowerShell cmdlets retain their normal provider semantics.
+$aliases = [ordered]@{
+    sl='Set-Location'; chdir='Set-Location'; pwd='Get-Location'; pushd='Push-Location'; popd='Pop-Location'
+    ls='Get-ChildItem'; dir='Get-ChildItem'; gci='Get-ChildItem'; cat='Get-Content'; type='Get-Content'; gc='Get-Content'
+    echo='Write-Output'; write='Write-Output'; cp='Copy-Item'; copy='Copy-Item'; cpi='Copy-Item'
+    mv='Move-Item'; move='Move-Item'; mi='Move-Item'; rm='Remove-Item'; del='Remove-Item'; rd='Remove-Item'
+    ri='Remove-Item'; rmdir='Remove-Item'; erase='Remove-Item'; ren='Rename-Item'; rni='Rename-Item'
+    h='Get-History'; history='Get-History'; ghy='Get-History'; clhy='Clear-History'; man='Get-Help'; help='Get-Help'
+    gip='Get-ItemProperty'; which='Get-Command'; gcm='Get-Command'; ps='Get-Process'; gps='Get-Process'
+    kill='Stop-Process'; sps='Stop-Process'; grep='Select-String'; sls='Select-String'; sort='Sort-Object'
+    tee='Tee-Object'; diff='Compare-Object'; compare='Compare-Object'; measure='Measure-Object'
+    curl='Invoke-WebRequest'; wget='Invoke-WebRequest'; iwr='Invoke-WebRequest'; irm='Invoke-RestMethod'
+    alias='Get-Alias'; gal='Get-Alias'; sal='Set-Alias'; foreach='ForEach-Object'; '%'='ForEach-Object'
+    where='Where-Object'; '?'='Where-Object'; select='Select-Object'; clear='Clear-Host'; cls='Clear-Host'
+}
+foreach ($entry in $aliases.GetEnumerator()) {
+    $existing=Get-Item -LiteralPath ('Alias:'+$entry.Key) -ErrorAction Ignore
+    if ($existing -and $existing.Definition -ceq $entry.Value) { continue }
+    if ($existing) { Set-Alias -Name $entry.Key -Value $entry.Value -Option $existing.Options -Scope Global -Force }
+    else { Set-Alias -Name $entry.Key -Value $entry.Value -Scope Global }
+}
+
+function global:Set-WorkspaceLocation {
+    [CmdletBinding(DefaultParameterSetName='Path')]
+    param([Parameter(Position=0,ParameterSetName='Path')][string]$Path,
+          [Parameter(Mandatory,ParameterSetName='Literal')][string]$LiteralPath,
+          [switch]$PassThru)
+    if ($PSCmdlet.ParameterSetName -eq 'Literal') {
+        Set-Location -LiteralPath $LiteralPath -PassThru:$PassThru
+        return
+    }
+    if (!$Path) { $Path=if ($env:PWSH_USER_SCRIPTS) { $env:PWSH_USER_SCRIPTS } else { $HOME } }
+    try { Set-Location -Path $Path -PassThru:$PassThru -ErrorAction Stop; return }
+    catch {
+        if ($_.Exception -isnot [Management.Automation.ItemNotFoundException] -or
+            (Get-Location).Provider.Name -ne 'FileSystem' -or [WildcardPattern]::ContainsWildcardCharacters($Path)) { throw }
+        $requested=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        if (![IO.Path]::IsPathFullyQualified($requested)) { throw }
+        $root=[IO.Path]::GetPathRoot($requested)
+        $resolved=$root
+        foreach ($part in $requested.Substring($root.Length).Split([IO.Path]::DirectorySeparatorChar,[StringSplitOptions]::RemoveEmptyEntries)) {
+            $exact=[IO.Path]::Combine($resolved,$part)
+            if ([IO.Directory]::Exists($exact)) { $resolved=$exact; continue }
+            if (![IO.Directory]::Exists($resolved)) { throw }
+            $matches=@([IO.DirectoryInfo]::new($resolved).EnumerateDirectories() | Where-Object { [string]::Equals($_.Name,$part,[StringComparison]::OrdinalIgnoreCase) })
+            if ($matches.Count -ne 1) { throw }
+            $resolved=$matches[0].FullName
+        }
+        Set-Location -LiteralPath $resolved -PassThru:$PassThru
+    }
+}
+$cdAlias=Get-Item -LiteralPath Alias:cd -ErrorAction Ignore
+if ($cdAlias) { Set-Alias cd Set-WorkspaceLocation -Option $cdAlias.Options -Scope Global -Force }
+else { Set-Alias cd Set-WorkspaceLocation -Scope Global }
+function global:cd.. { Set-Location .. }
+function global:cd... { Set-Location ../.. }
+function global:Clear-Host { Write-Host -NoNewline "`e[2J`e[H" }
+function global:mkdir { param([Parameter(ValueFromPipeline=$true)][string[]]$Path) process { New-Item -ItemType Directory -Path $Path } }
+function global:deltree { param([Parameter(ValueFromPipeline=$true)][string[]]$Path) process { Remove-Item -Recurse -Force -Path $Path } }
+function global:ipconfig {
+    [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+        Where-Object OperationalStatus -eq 'Up' |
+        ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
+        Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and ![System.Net.IPAddress]::IsLoopback($_.Address) } |
+        Select-Object Address,IPv4Mask
+}

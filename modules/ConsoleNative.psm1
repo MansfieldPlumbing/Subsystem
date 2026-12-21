@@ -164,17 +164,23 @@ function Invoke-PwshNative {
     <# Runs a packaged executable by logical name and streams UTF-8 output.
        InputText is sent verbatim and followed by EOF. LASTEXITCODE holds
        the child's exit status, or 128 plus its terminating signal. #>
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName='Installed')]
     param(
-        [Parameter(Mandatory)][ValidateScript({ $_ -cmatch '\A[a-z0-9][a-z0-9-]{0,47}\z' })][string] $Name,
+        [Parameter(Mandatory,ParameterSetName='Installed')][ValidateScript({ $_ -cmatch '\A[a-z0-9][a-z0-9-]{0,47}\z' })][string] $Name,
+        [Parameter(Mandatory,ParameterSetName='System')][ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string] $SystemCommand,
         [string[]] $ArgumentList = @(),
         [AllowEmptyString()][string] $InputText = '',
         [ValidateSet('Error', 'Information')][string] $Stderr = 'Error'
     )
     $native = $script:Native
     $m = $script:Marshal
-    $path = [IO.Path]::Combine($native.Directory, "libpwsh-tool-$Name.so")
-    if (-not [IO.File]::Exists($path)) { throw "No installer-packaged executable named '$Name'." }
+    if ($PSCmdlet.ParameterSetName -eq 'System') {
+        $path = [IO.Path]::Combine('/system/bin',$SystemCommand)
+        if (![IO.File]::Exists($path)) { throw "Android system command '$SystemCommand' is unavailable." }
+    } else {
+        $path = [IO.Path]::Combine($native.Directory, "libpwsh-tool-$Name.so")
+        if (![IO.File]::Exists($path)) { throw "No installer-packaged executable named '$Name'." }
+    }
 
     $memory = [IntPtr]::Zero
     $child = @{ Pty = $false; Id = 0; Fds = [int[]]@(-1, -1, -1) }
@@ -256,6 +262,17 @@ function Invoke-PwshNative {
         foreach ($fd in $child.Fds) { if ($fd -ge 0) { [void]$native.Close.Invoke($fd) } }
         if ($memory -ne [IntPtr]::Zero) { $m::FreeHGlobal($memory) }
     }
+}
+
+function Invoke-AndroidCommand {
+    <# Query the on-device Android system through its installed command. Native
+       processes inherit the application's UID and its existing permissions. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory,Position=0)][string]$Name,
+          [Parameter(Position=1)][string[]]$ArgumentList=@())
+    $lines=@(Invoke-PwshNative -SystemCommand $Name -ArgumentList $ArgumentList -ErrorAction Stop)
+    if ($LASTEXITCODE -ne 0) { throw "Android command '$Name' exited with $LASTEXITCODE." }
+    return [string]::Join("`n",[string[]]$lines)
 }
 
 # Resolve the additional libc exports only when opening the first terminal.
@@ -389,4 +406,4 @@ function Stop-PwshPty($Pty) {
     }
 }
 
-Export-ModuleMember -Function Invoke-PwshNative, Start-PwshPty, Send-PwshPty, Receive-PwshPty, Resize-PwshPty, Stop-PwshPty
+Export-ModuleMember -Function Invoke-PwshNative, Invoke-AndroidCommand, Start-PwshPty, Send-PwshPty, Receive-PwshPty, Resize-PwshPty, Stop-PwshPty

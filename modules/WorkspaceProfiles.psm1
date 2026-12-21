@@ -58,6 +58,11 @@ function Get-WorkspaceProfiles([string]$Root,[string]$Legacy,[string[]]$Tools) {
             $state.Schemes[$parts[0]]=[int[]]@(foreach ($rgb in $parts[1..20]) { [Convert]::ToInt32($rgb.Substring(1),16) })
         }
     }
+    # Keep PowerPad presets intact and offer a vivid yellow variation.
+    $vivid=[int[]]$state.Schemes['Campbell'].Clone()
+    $vivid[7]=0xd0d000
+    $vivid[15]=0xffff00
+    $state.Schemes['Campbell (vivid yellow)']=$vivid
     # PowerPadSettings.ResolveSyntax, in PowerPadSyntaxColors index order.
     $state.Syntax['PowerPad Dark']=@(0x9da8ba,0xff8994,0xa5db9f,0xf0ce8b,0x9dbbff,0xd5a8f0,0x98dee7)
     $state.Syntax['PowerPad Light']=@(0x626b79,0xb42943,0x28652a,0x745208,0x2959a5,0x803277,0x246970)
@@ -80,7 +85,7 @@ function Get-ProfileChoice($State,$Id,$Key) {
     if (!$value) { $value=$State.Overrides["Defaults|$Key"] }
     if ($value) { return $value }
     if ($Key -eq 'Syntax') { return 'Visual Studio Dark+' }
-    return 'Campbell'
+    return 'Campbell (vivid yellow)'
 }
 
 function Set-ProfileChoice($State,$Key,$Value) {

@@ -264,7 +264,7 @@ class Surface {
     }
 
     [void] Reset() {
-        $colors = [int[]]@(0xFFFFFF,0xFFD500,0xB90000,0xFF5900,0x009B48,0x0045AD)
+        $colors = [int[]]@(0xFFFFFF,0xFFFF00,0xB90000,0xFF5900,0x009B48,0x0045AD)
         $i = 0
         for ($x=-1;$x -le 1;$x++) {
             for ($y=-1;$y -le 1;$y++) {

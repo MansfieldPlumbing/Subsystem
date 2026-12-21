@@ -237,11 +237,27 @@ function New-ConsoleSession {
         try {
             [void]$import.AddCommand('Import-Module').AddParameter('Assembly', $assemblies).AddParameter('ErrorAction', 'Stop')
             [void]$import.Invoke()
+            if ($import.Streams.Error.Count) { throw $import.Streams.Error[0] }
+            if ($env:PWSH_USER_SCRIPTS -and [IO.Directory]::Exists($env:PWSH_USER_SCRIPTS)) {
+                $import.Commands.Clear()
+                [void]$import.AddCommand('Set-Location').AddParameter('LiteralPath',$env:PWSH_USER_SCRIPTS).AddParameter('ErrorAction','Stop')
+                [void]$import.Invoke()
+                if ($import.Streams.Error.Count) { throw $import.Streams.Error[0] }
+            }
+            $shell=Join-Path $PSScriptRoot 'ShellFunctions.ps1'
+            if (![IO.File]::Exists($shell)) { $shell=Join-Path $PSScriptRoot '../scripts/console/ShellFunctions.ps1' }
+            if ([IO.File]::Exists($shell)) {
+                $import.Commands.Clear()
+                [void]$import.AddCommand($shell,$false)
+                [void]$import.Invoke()
+                if ($import.Streams.Error.Count) { throw $import.Streams.Error[0] }
+            }
             if ($NativeModulePath) {
                 $import.Commands.Clear()
                 [void]$import.AddCommand('Import-Module').AddParameter('Name', $NativeModulePath).
                     AddParameter('ArgumentList', [object[]]@($NativeBindings)).AddParameter('ErrorAction', 'Stop')
                 [void]$import.Invoke()
+                if ($import.Streams.Error.Count) { throw $import.Streams.Error[0] }
             }
         }
         finally { $import.Dispose() }
