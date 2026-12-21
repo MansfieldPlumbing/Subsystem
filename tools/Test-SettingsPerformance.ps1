@@ -38,7 +38,7 @@ try {
     $counts = @{
         VoidCalls = 0; SetColor = 0; SetTextSize = 0; SetTypeface = 0
         DrawColor = 0; DrawRect = 0; DrawRoundRect = 0; DrawCircle = 0; DrawText = 0
-        MeasureText = 0; NewString = 0; DeleteLocalRef = 0; Save = 0; Restore = 0; Clip = 0
+        MeasureText = 0; NewString = 0; DeleteLocalRef = 0; Save = 0; Restore = 0; Clip = 0; SaveDepth = 1
     }
     $idSetColor = [IntPtr]101
     $idSetSize = [IntPtr]102
@@ -81,7 +81,12 @@ try {
         elseif ($mid -eq $idDrawRoundRect) { $counts.DrawRoundRect++ }
         elseif ($mid -eq $idDrawCircle) { $counts.DrawCircle++ }
         elseif ($mid -eq $idDrawText) { $counts.DrawText++ }
-        elseif ($mid -eq $idRestore) { $counts.Restore++ }
+        elseif ($mid -eq $idRestore) {
+            $target = [Runtime.InteropServices.Marshal]::ReadInt32($argsPtr)
+            if ($target -lt 1 -or $target -gt $counts.SaveDepth) { throw "Invalid restore count $target" }
+            $counts.SaveDepth = $target
+            $counts.Restore++
+        }
     }
     $bridge.CallObjectMethodA = [Func[IntPtr, IntPtr, IntPtr, IntPtr, IntPtr]] {
         param($env, $obj, $mid, $argsPtr)
@@ -90,7 +95,7 @@ try {
     }
     $bridge.CallIntMethodA = [Func[IntPtr, IntPtr, IntPtr, IntPtr, int]] {
         param($env, $obj, $mid, $argsPtr)
-        if ($mid -eq $idSave) { $counts.Save++; return 1 }
+        if ($mid -eq $idSave) { $counts.Save++; $prior = $counts.SaveDepth; $counts.SaveDepth++; return [int]$prior }
         return 700
     }
     $bridge.CallFloatMethodA = [Func[IntPtr, IntPtr, IntPtr, IntPtr, float]] {
@@ -119,6 +124,20 @@ try {
     $monoPtr = [IntPtr]999
     $bridge.Bind([IntPtr]1, [IntPtr]2, $monoPtr)
     try {
+        $list = [Activator]::CreateInstance($drawListType)
+        $list.Save(); $list.Save(); $list.Restore(1)
+        $bridge.Execute([IntPtr]77, $list)
+        if ($counts.Restore -ne 1 -or $counts.SaveDepth -ne 1) { throw 'Explicit restore must unwind both saved levels exactly once.' }
+        $list.ClearCommands(); $counts.Restore = 0
+        $list.Save(); $list.Save(); $list.Restore(2); $list.Restore(-1)
+        $bridge.Execute([IntPtr]77, $list)
+        if ($counts.Restore -ne 2 -or $counts.SaveDepth -ne 1) { throw 'Mixed explicit and implicit restores must unwind each save exactly once.' }
+        $list.ClearCommands(); $counts.Restore = 0
+        $list.Save(); $list.Save(); $list.Restore(2)
+        $bridge.Execute([IntPtr]77, $list)
+        if ($counts.Restore -ne 2 -or $counts.SaveDepth -ne 1) { throw 'Finally must unwind only the remaining save.' }
+        'PASS explicit, implicit and final Canvas restores preserve the save stack'
+
         # MeasureText caching: 100 calls across 4 distinct labels -> only 4 JNI calls
         for ($i = 0; $i -lt 100; $i++) {
             [void]$bridge.MeasureText(("Label-" + ($i % 4)), [float]18.0, $monoPtr)

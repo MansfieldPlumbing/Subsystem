@@ -2172,10 +2172,12 @@ class AndroidCanvasBridge {
                     7 {
                         $c = $List.Colors[$i]
                         if ($c -lt 1 -and $sp -gt 0) {
-                            $sp--
-                            $c = $this.SaveStack[$sp]
+                            $c = $this.SaveStack[$sp - 1]
                         }
-                        if ($c -ge 1) { $this.Restore($Canvas, $c) }
+                        if ($c -ge 1) {
+                            $this.Restore($Canvas, $c)
+                            while ($sp -gt 0 -and $this.SaveStack[$sp - 1] -ge $c) { $sp-- }
+                        }
                     }
                     8 { [void]$this.ClipRect($Canvas, $List.X0[$i], $List.Y0[$i], $List.X1[$i], $List.Y1[$i]) }
                     9 { $this.Translate($Canvas, $List.X0[$i], $List.Y0[$i]) }
