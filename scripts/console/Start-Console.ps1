@@ -793,10 +793,13 @@ Register-LooperTimer -Name Command -OnElapsed {
     Request-WindowDraw
 }
 Register-ActivityDestroyHandler {
-    Close-AndroidEditor
-    Remove-AndroidTypeface $global:TabFont
-    $global:TabFont = [IntPtr]::Zero
-    foreach ($tab in $global:ConsoleTabs.Items) { $tab.Close() }
+    try {
+        Close-AndroidEditor
+        Remove-AndroidTypeface $global:TabFont
+        $global:TabFont = [IntPtr]::Zero
+        foreach ($tab in $global:ConsoleTabs.Items) { $tab.Close() }
+    }
+    finally { Close-AudioOutput }
 }
 
 function global:Invoke-ConsoleCommand {

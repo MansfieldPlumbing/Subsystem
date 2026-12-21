@@ -1073,44 +1073,134 @@ function Stop-LooperTimer {
 
 # --- 8. Audio output ---------------------------------------------------------------------
 
-function Open-AudioOutput {
+class AndroidAudioOutput : IDisposable {
+    [hashtable] $Fn
+    [IntPtr] $Stream
+    [int] $Rate
+    [int] $Channels
+    [int] $Format
+    [int] $CapacityFrames
+
+    hidden [IntPtr] LiveStream() {
+        if ($this.Stream -eq [IntPtr]::Zero) { throw 'Audio output has been disposed.' }
+        return $this.Stream
+    }
+
+    [int] Write([Array] $Samples,[int] $OffsetFrames,[int] $Frames) {
+        $nativeStream=$this.LiveStream()
+        $sampleBytes=2
+        if ($this.Format -eq 2) {
+            if ($Samples -isnot [float[]]) { throw 'Expected interleaved floating-point samples.' }
+            $sampleBytes=4
+        }
+        elseif ($Samples -isnot [int16[]]) { throw 'Expected interleaved PCM16 samples.' }
+        if ($Samples.Length % $this.Channels -ne 0 -or $OffsetFrames -lt 0 -or $Frames -lt 0 -or
+            ([long]$OffsetFrames+$Frames)*$this.Channels -gt $Samples.Length) { throw 'Invalid audio frame range.' }
+        if (!$Frames) { return 0 }
+        $offset=[long]$OffsetFrames*$this.Channels*$sampleBytes
+        if ($offset -gt [int]::MaxValue) { throw 'Audio sample offset exceeds the addressable range.' }
+        $pin=[Runtime.InteropServices.GCHandle]::Alloc($Samples,[Runtime.InteropServices.GCHandleType]::Pinned)
+        try {
+            # AAudio counts interleaved frames, not individual channel samples.
+            # Zero timeout admits partial writes without blocking the presenter.
+            return $this.Fn.Write.Invoke($nativeStream,[IntPtr]::Add($pin.AddrOfPinnedObject(),[int]$offset),$Frames,[long]0)
+        }
+        finally { $pin.Free() }
+    }
+
+    [int] Pause() { return $this.Fn.Pause.Invoke($this.LiveStream()) }
+    [int] Resume() { return $this.Fn.Start.Invoke($this.LiveStream()) }
+    [int] State() { return $this.Fn.State.Invoke($this.LiveStream()) }
+    [long] FramesWritten() { return $this.Fn.FramesWritten.Invoke($this.LiveStream()) }
+    [long] FramesRead() { return $this.Fn.FramesRead.Invoke($this.LiveStream()) }
+    [int] XRunCount() { return $this.Fn.XRunCount.Invoke($this.LiveStream()) }
+    [int] DeviceId() { return $this.Fn.DeviceId.Invoke($this.LiveStream()) }
+
+    [void] Dispose() {
+        $nativeStream=$this.Stream
+        if ($nativeStream -eq [IntPtr]::Zero) { return }
+        $this.Stream=[IntPtr]::Zero
+        try { [void]$this.Fn.Stop.Invoke($nativeStream) }
+        finally { [void]$this.Fn.Close.Invoke($nativeStream) }
+    }
+}
+
+function New-AudioOutput {
     <#
-        Opens and starts one mono float AAudio output stream for short sounds
+        Opens an independently owned AAudio output stream and starts it.
         (aaudio/AAudio.h, frameworks/av 402dbe88: AAUDIO_FORMAT_PCM_FLOAT 2,
         AAUDIO_PERFORMANCE_MODE_NONE 10, AAUDIO_USAGE_ASSISTANCE_SONIFICATION 13).
-        The buffer capacity holds a whole sound, so Write-AudioOutput never
-        waits and never stalls the main thread. Output needs no permission.
-        Returns the stream's sample rate.
+        Request a rate of zero for the device default. The output reports the
+        actual negotiated rate. Write returns admitted frames or the native
+        error code; the caller may retry the unconsumed frames on a later tick.
+        The caller owns Dispose and should call it before its lifetime ends.
     #>
-    param([int] $CapacityFrames = 16384, [int] $Usage = 13)   # 13 ASSISTANCE_SONIFICATION, 14 GAME (media volume)
+    param([ValidateRange(1,2147483647)][int] $CapacityFrames=16384,
+        [int] $Usage=13,[ValidateRange(1,2)][int] $Channels=1,
+        [ValidateRange(0,384000)][int] $SampleRate=0,[ValidateSet('Float','Pcm16')][string] $Format='Float')
+    $formatId=if ($Format -eq 'Float') {2} else {1}
     $aa = @{}
     foreach ($e in @(
         @('CreateBuilder', 'AAudio_createStreamBuilder', [int], @($I)),
         @('SetFormat', 'AAudioStreamBuilder_setFormat', [void], @($I, [int])),
         @('SetChannels', 'AAudioStreamBuilder_setChannelCount', [void], @($I, [int])),
+        @('SetRate', 'AAudioStreamBuilder_setSampleRate', [void], @($I, [int])),
         @('SetPerformance', 'AAudioStreamBuilder_setPerformanceMode', [void], @($I, [int])),
         @('SetUsage', 'AAudioStreamBuilder_setUsage', [void], @($I, [int])),
         @('SetCapacity', 'AAudioStreamBuilder_setBufferCapacityInFrames', [void], @($I, [int])),
         @('Open', 'AAudioStreamBuilder_openStream', [int], @($I, $I)),
         @('DeleteBuilder', 'AAudioStreamBuilder_delete', [int], @($I)),
         @('Start', 'AAudioStream_requestStart', [int], @($I)),
+        @('Pause', 'AAudioStream_requestPause', [int], @($I)),
+        @('Stop', 'AAudioStream_requestStop', [int], @($I)),
+        @('Close', 'AAudioStream_close', [int], @($I)),
         @('Write', 'AAudioStream_write', [int], @($I, $I, [int], [long])),
-        @('Rate', 'AAudioStream_getSampleRate', [int], @($I)))) {
+        @('Rate', 'AAudioStream_getSampleRate', [int], @($I)),
+        @('Channels', 'AAudioStream_getChannelCount', [int], @($I)),
+        @('Format', 'AAudioStream_getFormat', [int], @($I)),
+        @('Capacity', 'AAudioStream_getBufferCapacityInFrames', [int], @($I)),
+        @('State', 'AAudioStream_getState', [int], @($I)),
+        @('FramesWritten', 'AAudioStream_getFramesWritten', [long], @($I)),
+        @('FramesRead', 'AAudioStream_getFramesRead', [long], @($I)),
+        @('XRunCount', 'AAudioStream_getXRunCount', [int], @($I)),
+        @('DeviceId', 'AAudioStream_getDeviceId', [int], @($I)))) {
         $aa[$e[0]] = Get-NativeExport 'libaaudio.so' $e[1] $e[2] ([type[]]$e[3])
     }
     $out = $Interop::AllocHGlobal([IntPtr]::Size)
+    $output=[AndroidAudioOutput]::new()
+    $output.Fn=$aa
     try {
         if ($aa.CreateBuilder.Invoke($out) -ne 0) { throw 'AAudio_createStreamBuilder failed.' }
         $b = $Interop::ReadIntPtr($out, 0)
-        $aa.SetFormat.Invoke($b, 2); $aa.SetChannels.Invoke($b, 1); $aa.SetPerformance.Invoke($b, 10)
-        $aa.SetUsage.Invoke($b, $Usage); $aa.SetCapacity.Invoke($b, $CapacityFrames)
-        $rc = $aa.Open.Invoke($b, $out); [void]$aa.DeleteBuilder.Invoke($b)
+        try {
+            $aa.SetFormat.Invoke($b,$formatId); $aa.SetChannels.Invoke($b,$Channels); $aa.SetPerformance.Invoke($b,10)
+            if ($SampleRate) { $aa.SetRate.Invoke($b,$SampleRate) }
+            $aa.SetUsage.Invoke($b,$Usage); $aa.SetCapacity.Invoke($b,$CapacityFrames)
+            $rc=$aa.Open.Invoke($b,$out)
+        }
+        finally { [void]$aa.DeleteBuilder.Invoke($b) }
         if ($rc -ne 0) { throw "AAudioStreamBuilder_openStream rc=$rc" }
-        $stream = $Interop::ReadIntPtr($out, 0)
-        if ($aa.Start.Invoke($stream) -ne 0) { throw 'AAudioStream_requestStart failed.' }
+        $output.Stream=$Interop::ReadIntPtr($out,0)
+        $output.Rate=$aa.Rate.Invoke($output.Stream)
+        $output.Channels=$aa.Channels.Invoke($output.Stream)
+        $output.Format=$aa.Format.Invoke($output.Stream)
+        $output.CapacityFrames=$aa.Capacity.Invoke($output.Stream)
+        if ($output.Channels -ne $Channels -or $output.Format -ne $formatId -or $output.Rate -le 0) {
+            throw 'AAudio negotiated an incompatible channel count or sample format.'
+        }
+        if ($output.Resume() -ne 0) { throw 'AAudioStream_requestStart failed.' }
     }
+    catch { $output.Dispose();throw }
     finally { $Interop::FreeHGlobal($out) }
-    $script:Audio = @{ Fn = $aa; Stream = $stream; Rate = $aa.Rate.Invoke($stream) }
+    return $output
+}
+
+function Open-AudioOutput {
+    # Existing console sound-effects API. Independent streams use New-AudioOutput.
+    param([int] $CapacityFrames=16384,[int] $Usage=13)
+    $output=New-AudioOutput -CapacityFrames $CapacityFrames -Usage $Usage
+    Close-AudioOutput
+    $script:Audio=$output
     $script:Audio.Rate
 }
 
@@ -1118,9 +1208,13 @@ function Write-AudioOutput {
     <# Queues mono float samples without waiting; frames beyond the free buffer space are dropped. Returns the frames queued. #>
     param([Parameter(Mandatory)][float[]] $Samples)
     if ($null -eq $script:Audio) { return 0 }
-    $handle = [Runtime.InteropServices.GCHandle]::Alloc($Samples, [Runtime.InteropServices.GCHandleType]::Pinned)
-    try { $script:Audio.Fn.Write.Invoke($script:Audio.Stream, $handle.AddrOfPinnedObject(), $Samples.Length, [long]0) }
-    finally { $handle.Free() }
+    return $script:Audio.Write($Samples,0,$Samples.Length)
+}
+
+function Close-AudioOutput {
+    $output=$script:Audio
+    $script:Audio=$null
+    if ($output) { $output.Dispose() }
 }
 
 # --- 9. Keyboard ------------------------------------------------------------------------
@@ -1359,7 +1453,7 @@ function Connect-AndroidSurface([IntPtr] $Window, [IntPtr] $Queue) {
 
 Export-ModuleMember -Function Connect-AndroidSurface, New-NativeFunction, Get-NativeExport, Write-AndroidLog, ConvertTo-ArgbColor,
     Get-SystemBarInsets, Register-InputHandler, Request-WindowDraw, Set-AndroidClipboard, Get-AndroidClipboard,
-    Invoke-HapticFeedback, Register-LooperTimer, Start-LooperTimer, Stop-LooperTimer, Open-AudioOutput, Write-AudioOutput,
+    Invoke-HapticFeedback, Register-LooperTimer, Start-LooperTimer, Stop-LooperTimer, New-AudioOutput, Open-AudioOutput, Write-AudioOutput, Close-AudioOutput,
     Open-AndroidEditor, Read-AndroidEditor, Close-AndroidEditor, Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Join-AndroidDeadKey, Get-AndroidTypeface, Get-AndroidSystemTypeface, Remove-AndroidTypeface,
     Add-CanvasPixels, Remove-CanvasPixels, Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,

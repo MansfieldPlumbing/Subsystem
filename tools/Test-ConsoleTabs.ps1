@@ -163,7 +163,7 @@ try {
         catch { if ($_.Exception.Message -ne 'App is unavailable. Reopen the menu.') { throw } }
         $canvas = [IO.Path]::Combine($appDir.FullName,'Drawing.canvas.ps1')
         try {
-            [IO.File]::WriteAllText($canvas,'@{State=@{N=0}; Draw={param($s) $s.N++}; Input={ $true }}')
+            [IO.File]::WriteAllText($canvas,'@{State=@{N=0;Closed=0}; Draw={param($s) $s.N++}; Input={ $true }; Close={param($s) $s.Closed++}}')
             Add-ConsoleTab $tabs -Script ([IO.FileInfo]::new($canvas))
             $view = $tabs.Active
             & $view.App.Draw $view.App.State
@@ -171,6 +171,8 @@ try {
                 throw 'Canvas tab should handle drawing without a worker.'
             }
             [void]$tabs.Close()
+            $view.Close()
+            if ($view.App.State.Closed -ne 1) { throw 'Canvas teardown was not exactly once.' }
         }
         finally { [IO.File]::Delete($canvas) }
         'PASS private Canvas tab activation without a worker'

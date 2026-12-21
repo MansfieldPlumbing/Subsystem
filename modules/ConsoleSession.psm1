@@ -20,6 +20,11 @@ class CanvasTab : WorkspaceTab {
             $this.App.Pixel.Detach()
             Remove-CanvasPixels $this.App.State.Buffer
         }
+        elseif ($this.App['Close'] -is [scriptblock]) {
+            $close=$this.App.Close
+            $this.App.Close=$null
+            $null=& $close $this.App.State
+        }
     }
 }
 
@@ -121,6 +126,9 @@ function Add-ConsoleTab {
         $view.App = & $Script.FullName
         if ($view.App.Draw -isnot [scriptblock] -or $view.App.Input -isnot [scriptblock]) {
             throw 'Canvas apps must provide Draw and Input handlers.'
+        }
+        if ($view.App['Close'] -and $view.App.Close -isnot [scriptblock]) {
+            throw 'Canvas app Close handler must be a scriptblock.'
         }
         $Tabs.Add($view)
         return
