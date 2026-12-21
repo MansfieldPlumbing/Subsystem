@@ -1,17 +1,18 @@
 # Notepad.canvas.ps1. Adapted from Scott Mansfield's Notepad.ps1 menu,
 # status and viewport semantics. PowerPad supplies the compiled text engine.
-$bytes=[Convert]::FromBase64String('@IMAGE@')
-$image=[Reflection.Assembly]::Load($bytes)
+$image=[Reflection.Assembly]::Load([Convert]::FromBase64String('@IMAGE@'))
 $type=$image.GetType('PowerPadDocument',$true)
 $lexer=$image.GetType('PowerPadPowerShellLexer',$true)
+$tabType=$image.GetType('PowerPadTab',$true)
+$syntaxType=$image.GetType('PowerPadSyntaxColors',$true)
 $folder=[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,'Notes'))
 $apps=[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,'Apps'))
 if ($folder.LinkTarget -or $apps.LinkTarget) { throw 'Linked workspace folder' }
 $s=@{
     Apps=$apps;IsScript=$false;OpenScript=$false;SaveScript=$false
-    Type=$type; Lexer=$lexer; Doc=$type::new(''); Folder=$folder
+    Type=$type; Lexer=$lexer; SyntaxType=$syntaxType; Doc=$type::new(''); Folder=$folder; Tab=$tabType::new()
     Tokens=[Activator]::CreateInstance($lexer.GetMethod('Scan').GetParameters()[2].ParameterType)
-    Palette=@{Variable=0xff9cdcfe;String=0xffce9178;Comment=0xff78b66a;Keyword=0xffc586c0;Number=0xffb5cea8;Operator=0xffd4d4d4;Type=0xff4ec9b0;Command=0xffdcdcaa}
+    Palette=[int[]]@(0x6a9955,0x569cd6,0xce9178,0xb5cea8,0x9cdcfe,0xc586c0,0x4ec9b0)
     Menus=@('File','Edit','View'); Items=@{
         File=@('New','Open…','Save','Save as…','Open script…','Save as script…')
         Edit=@('Undo','Redo','Cut','Copy','Paste','Select all','Find…')
@@ -20,6 +21,8 @@ $s=@{
     Menu='';Name='';Zoom=100;Numbers=$true;Status=$true;Syntax=$true;First=0;Left=0;Pos=0;Anchor=0
     Reveal=$true;Message='';Animating=$false;Cache=@{};Page=0;Draft='';FindQuery=''
 }
+$s.Doc.Title='Untitled'
+$s.Tab.Document=$s.Doc
 $s.Load={
     param($s,$name,[bool]$scriptFile=$false)
     $text=''
@@ -31,6 +34,9 @@ $s.Load={
     }
     $t=$s.Type
     $s.Doc=$t::new($text)
+    $s.Doc.Title=if ($name) { $name } else { 'Untitled' }
+    if ($name) { $s.Doc.Path=$file.FullName }
+    $s.Tab.Document=$s.Doc
     $s.Name=$name
     $s.IsScript=$scriptFile
     $s.SaveScript=$s.OpenScript=$false
@@ -86,6 +92,7 @@ $s.Action={
             if ($s.Draft) { [IO.File]::Delete($s.Draft);$s.Draft='' }
             $s.IsScript=$publish;$s.SaveScript=$false
             $s.Original=$text;$s.Name=$name;$d.MarkSaved()
+            $d.Title=$name;$d.Path=$file.FullName
             $s.Message=if ($publish) {'Saved in Apps. Open from New tab.'} else {'Saved'}
             return
         }
@@ -161,14 +168,24 @@ $s.Draw={
     }
     $s.First=[Math]::Clamp([int]$s.First,0,[Math]::Max(0,$count-$rows))
     $white=0xfff1f1f1;$muted=0xffa6a6a6;$accent=0xff60cdff
-    Add-CanvasRect $canvas 0 0 $w $h 0xff202020
+    $background=0xff202020;$selection=0xff264f78
+    if ($global:Profiles) {
+        $profile=$global:Profiles.Default
+        $scheme=$global:Profiles.Schemes[(Get-ProfileChoice $global:Profiles $profile Schemes)]
+        $s.Palette=[int[]]$global:Profiles.Syntax[(Get-ProfileChoice $global:Profiles $profile Syntax)]
+        $white=-16777216 -bor $scheme[0]
+        $background=-16777216 -bor $scheme[1]
+        $accent=-16777216 -bor $scheme[2]
+        $selection=-16777216 -bor $scheme[3]
+    }
+    Add-CanvasRect $canvas 0 0 $w $h $background
     Add-CanvasRect $canvas 0 0 $w $u 0xff292929
     for ($i=0;$i -lt 3;$i++) {
         $x=$i*1.47*$u
         if ($s.Menu -eq $s.Menus[$i]) { Add-CanvasRoundRect $canvas ($x+4) 5 ($x+1.47*$u-4) ($u-5) (0.1*$u) 0xff424242 }
         Add-CanvasText $canvas $s.Menus[$i] ($x+0.24*$u) (0.61*$u) (0.345*$u) $white
     }
-    $title=if (!$s.Name) {'Untitled'} else {$s.Name}
+    $title=$s.Tab.Caption()
     if ($d.Modified()) { $title='• '+$title }
     if ($title.Length -gt 19) { $title=$title.Substring(0,18)+'…' }
     Add-CanvasText $canvas $title (4.8*$u) (0.59*$u) (0.275*$u) $muted
@@ -197,7 +214,7 @@ $s.Draw={
         if ($until -gt $from) {
             $left=$x0+(Measure-CanvasText ($d.GetText($a,$from-$a)) -Size $font)
             $right=$x0+(Measure-CanvasText ($d.GetText($a,$until-$a)) -Size $font)
-            Add-CanvasRect $canvas $left $y $right ($y+$lh) 0xff264f78
+            Add-CanvasRect $canvas $left $y $right ($y+$lh) $selection
         }
         if ($length -gt 0) {
             $at=$a
@@ -205,7 +222,8 @@ $s.Draw={
                 foreach ($span in $s.Cache[$i].Tokens) {
                     $b=[Math]::Max($a,$start+$span.Start)
                     $e=[Math]::Min($a+$length,$start+$span.Start+$span.Length)
-                    $color=$s.Palette[[string]$span.Kind]
+                    $syntaxType=$s.SyntaxType
+                    $color=-16777216 -bor $s.Palette[$syntaxType::Index($span.Kind)-8]
                     if (!$color -or $e -le $b) {continue}
                     if ($b -gt $at) {
                         $prefix=Measure-CanvasText ($d.GetText($a,$at-$a)) -Size $font
@@ -357,4 +375,4 @@ $s.Input={
     }
     catch { $s.Message=$_.Exception.GetBaseException().Message;return $true }
 }
-@{State=$s;Draw=$s.Draw;Input=$s.Input}
+@{State=$s;Draw=$s.Draw;Input=$s.Input;Caption={param($state) $state.Tab.Caption()}}

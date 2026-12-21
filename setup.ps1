@@ -1728,6 +1728,7 @@ $script:PersistedMethods = [System.Collections.Generic.List[object]]::new()
 
 # -Startup ConsoleHost script assets, read once by Get-StartupScriptAssets.
 $script:StartupScriptAssets = $null
+$script:StockAppAssets = $null
 
 # ==============================================================================
 # Expression kit
@@ -2938,7 +2939,7 @@ function New-PscGeometryLibrary {
 }
 
 function New-PscSurfaceImage {
-    param([string] $Compiler,[string] $Directory,[string] $Source)
+    param([string] $Compiler,[string] $Directory,[string] $Source,[string] $AssemblyName='Pwsh.Surface')
     $api = & $Compiler -Mode Api -ErrorAction Stop
     $document = $api.OpenDocument($Source)
     $entry = @($document.Query('Declaration','Surface','',256) | Where-Object {
@@ -2949,16 +2950,53 @@ function New-PscSurfaceImage {
     $names = [string[]]@(foreach ($statement in $scope.EndBlock.Statements) {
         if ($statement -is [Management.Automation.Language.TypeDefinitionAst]) { $statement.Name }
     })
-    $image = New-PscDeclarationImage $Compiler $Directory 'Pwsh.Surface' $scope $names
+    $image = New-PscDeclarationImage $Compiler $Directory $AssemblyName $scope $names
     $type = $image.Assembly.GetType('Surface',$true)
     if (!$type.GetConstructor([type[]]@())) { throw 'Expected a public, parameterless Surface constructor.' }
     return $image
 }
 
+function New-PscStockApps {
+    param([string] $Compiler,[string] $Directory)
+    $stage=[IO.Directory]::CreateTempSubdirectory('subsystem-stock-')
+    $powerPad=Join-Path $stage.FullName 'PowerPad.ps1'
+    $license=Join-Path $stage.FullName 'LICENSE'
+    $notepad=Join-Path $stage.FullName 'Notepad.ps1'
+    $document=Join-Path $stage.FullName 'PowerPad.Document.dll'
+    try {
+        $revision='cf51b1d7373dfe41e2297a70752bb13d7377e9f7'
+        $expectedSource='800A40EEF6A33296F2BB1750C4561CF08C9CCC70EEB8A3A62A20C1911B8FCC5B'
+        $expectedLicense='C2D6ACEDC49C01BD14F142A07D62C91ECE4BC62D02BA035C135A6C03F29FF150'
+        $local=Join-Path (Split-Path $script:RepositoryRoot -Parent) 'PowerPad'
+        $localSource=Join-Path $local 'PowerPad.ps1'
+        $localLicense=Join-Path $local 'LICENSE'
+        if ([IO.File]::Exists($localSource) -and [IO.File]::Exists($localLicense) -and
+            (Get-FileHash -LiteralPath $localSource).Hash -ceq $expectedSource) {
+            [IO.File]::Copy($localSource,$powerPad)
+            [IO.File]::WriteAllText($license,[IO.File]::ReadAllText($localLicense).Replace("`r`n","`n"))
+        } else {
+            $base="https://raw.githubusercontent.com/MansfieldPlumbing/PowerPad/$revision"
+            Invoke-WebRequest -Uri "$base/PowerPad.ps1" -OutFile $powerPad
+            Invoke-WebRequest -Uri "$base/LICENSE" -OutFile $license
+        }
+        if ((Get-FileHash -LiteralPath $powerPad).Hash -cne $expectedSource -or
+            (Get-FileHash -LiteralPath $license).Hash -cne $expectedLicense) { throw 'Stock PowerPad source or license does not match the admitted revision' }
+        & (Join-Path $script:RepositoryRoot 'tools/New-NotepadApp.ps1') -PowerPadPath $powerPad -PscPath $Compiler -OutputPath $notepad -ImagePath $document | Write-Host
+        $cube=New-PscSurfaceImage $Compiler $Directory (Join-Path $script:RepositoryRoot 'scripts/graphics/Cube.ps1') 'Pwsh.Stock.Cube'
+        $script:StockAppAssets=[ordered]@{
+            'Notepad.ps1'=[IO.File]::ReadAllBytes($notepad)
+            'Cube.ps1'=[IO.File]::ReadAllBytes((Join-Path $script:RepositoryRoot 'scripts/apps/Cube.ps1'))
+        }
+        return [ordered]@{'PowerPad.Document.dll'=[IO.File]::ReadAllBytes($document);'Pwsh.Stock.Cube.dll'=$cube.Bytes}
+    }
+    finally { $stage.Delete($true) }
+}
+
 function New-PscWorkspaceImages {
     param([string] $Compiler, [string] $Directory)
-    $classes = @('WorkspaceTab','SettingCard','SettingsTab','TabStrip','ConsoleTabs')
-    if ($SettingsFirst) { $classes += 'ControlDeck','SurfaceSession','AndroidSettings' }
+    $classes = @('WorkspaceTab','SettingCard','SettingsTab','TabStrip','ConsoleTabs','SurfaceSession',
+        'SurfaceTheme','SurfaceHitNode','SurfaceHitTree','SurfaceDrawList','SurfaceSettingsScene','AndroidCanvasBridge')
+    if ($SettingsFirst) { $classes += 'ControlDeck','AndroidSettings' }
     $workspace = New-PscModuleImage $Compiler $Directory 'Pwsh.Workspace' `
         (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') $classes
     $terminal = New-PscModuleImage $Compiler $Directory 'Pwsh.Terminal' `
@@ -3446,6 +3484,8 @@ function Add-GeneratedAssemblyCandidates {
         $generated['PSC.AndroidInterop.dll'] = New-PscAndroidInteropImage `
             -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
             -Directory ([IO.Path]::GetDirectoryName($script:ApkPath)) -Slots $script:JniFunctionTable
+        $stock=New-PscStockApps (Resolve-Path -LiteralPath $PscPath).ProviderPath ([IO.Path]::GetDirectoryName($script:ApkPath))
+        foreach ($entry in $stock.GetEnumerator()) { $generated.Add($entry.Key,$entry.Value) }
     }
     $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -WorkspaceType $workspaceType -SurfaceType $surfaceType
     foreach ($item in $generated.GetEnumerator()) {
@@ -3469,7 +3509,7 @@ function Invoke-SelectionStep {
         throw "Payload '$Payload' is not built yet. Only Minimal is."
     }
     $manifest = @(Get-MinimalAssemblyManifest)
-    if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Workspace.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll' }
+    if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Workspace.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll','PowerPad.Document.dll','Pwsh.Stock.Cube.dll' }
     if ($SurfacePath) { $manifest += 'Pwsh.Surface.dll' }
     Add-GeneratedAssemblyCandidates
 
@@ -7856,6 +7896,9 @@ function Get-StartupScriptAssets {
             $byName[$name] = [Text.Encoding]::UTF8.GetBytes($text.Replace($directive,''))
         }
         else { $byName[$name] = [System.IO.File]::ReadAllBytes($path) }
+    }
+    if ($script:StockAppAssets) {
+        foreach ($entry in $script:StockAppAssets.GetEnumerator()) { $byName.Add($entry.Key,$entry.Value) }
     }
     $hash = [System.Security.Cryptography.IncrementalHash]::CreateHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)
     try {

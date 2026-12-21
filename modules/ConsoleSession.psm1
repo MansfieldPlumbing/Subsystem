@@ -40,8 +40,9 @@ function Close-SurfaceAudio($State) {
         } finally { $output.Dispose() }
     }
 }
-function Open-SurfaceTab([ConsoleTabs] $Tabs) {
-    $session=$Tabs.Surface
+function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
+    if (!$Session) { $Session=$Tabs.Surface }
+    $session=$Session
     if (!$session) { throw 'No packaged surface application' }
     foreach ($item in $Tabs.Items) {
         if ($item -is [CanvasTab] -and $item.App.Surface -eq $session) { $Tabs.Select($item); return }
@@ -167,9 +168,15 @@ function Add-ConsoleTab {
             throw 'App is unavailable. Reopen the menu.'
         }
     }
-    if ($Script -and $Script.Name.EndsWith('.canvas.ps1',[StringComparison]::Ordinal)) {
+    $stock = $Script -and $env:PWSH_APP_SCRIPTS -and $Script.Directory.FullName -ceq [IO.Path]::TrimEndingDirectorySeparator($env:PWSH_APP_SCRIPTS)
+    if ($stock -and $Script.Name -ceq 'Cube.ps1') {
+        $session = & $Script.FullName
+        Open-SurfaceTab $Tabs $session
+        return
+    }
+    if ($Script -and ($Script.Name.EndsWith('.canvas.ps1',[StringComparison]::Ordinal) -or ($stock -and $Script.Name -ceq 'Notepad.ps1'))) {
         $view = [CanvasTab]::new()
-        $view.Caption = $Script.Name.Substring(0,$Script.Name.Length-11)
+        $view.Caption = if ($stock) { $Script.BaseName } else { $Script.Name.Substring(0,$Script.Name.Length-11) }
         $view.App = & $Script.FullName
         if ($view.App.Draw -isnot [scriptblock] -or $view.App.Input -isnot [scriptblock]) {
             throw 'Canvas apps must provide Draw and Input handlers.'
@@ -177,6 +184,7 @@ function Add-ConsoleTab {
         if ($view.App['Close'] -and $view.App.Close -isnot [scriptblock]) {
             throw 'Canvas app Close handler must be a scriptblock.'
         }
+        if ($view.App.Caption -is [scriptblock]) { $view.Caption = & $view.App.Caption $view.App.State }
         $Tabs.Add($view)
         return
     }

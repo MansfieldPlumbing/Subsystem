@@ -42,9 +42,21 @@ function Get-WorkspaceProfiles([string]$Root,[string]$Legacy,[string[]]$Tools) {
         'CGA|#AAAAAA|#000000|#00AA00|#FFFFFF|#000000|#AA0000|#00AA00|#AA5500|#0000AA|#AA00AA|#00AAAA|#AAAAAA|#555555|#FF5555|#55FF55|#FFFF55|#5555FF|#FF55FF|#55FFFF|#FFFFFF'
         'IBM 5153|#AAAAAA|#000000|#00AA00|#FFFFFF|#000000|#AA0000|#00AA00|#C47E00|#0000AA|#AA00AA|#00AAAA|#AAAAAA|#555555|#FF5555|#55FF55|#FFFF55|#5555FF|#FF55FF|#55FFFF|#FFFFFF'
     )
-    foreach ($line in $tables) {
-        $parts=$line.Split('|')
-        $state.Schemes[$parts[0]]=[int[]]@(foreach ($rgb in $parts[1..20]) { [Convert]::ToInt32($rgb.Substring(1),16) })
+    if ($env:PWSH_APP_SCRIPTS -and [IO.File]::Exists([IO.Path]::Combine($env:PWSH_APP_SCRIPTS,'Notepad.ps1'))) {
+        # The stock build acquires the palette from the same compiled PowerPad
+        # image used by Notepad. Existing plain console builds use the donor data.
+        $paletteType=[Reflection.Assembly]::Load('PowerPad.Document').GetType('PowerPadColorScheme',$true)
+        foreach ($option in $paletteType::TerminalOptions()) {
+            if ($option.Value -eq 'custom') { continue }
+            $scheme=$paletteType::ResolveTerminal($option.Value,[string[]]@())
+            $colors=@($scheme.Foreground,$scheme.Background,$scheme.CursorColor,$scheme.SelectionBackground)+$scheme.Ansi
+            $state.Schemes[$scheme.Name]=[int[]]@(foreach ($rgb in $colors) { [Convert]::ToInt32($rgb.Substring(1),16) })
+        }
+    } else {
+        foreach ($line in $tables) {
+            $parts=$line.Split('|')
+            $state.Schemes[$parts[0]]=[int[]]@(foreach ($rgb in $parts[1..20]) { [Convert]::ToInt32($rgb.Substring(1),16) })
+        }
     }
     # PowerPadSettings.ResolveSyntax, in PowerPadSyntaxColors index order.
     $state.Syntax['PowerPad Dark']=@(0x9da8ba,0xff8994,0xa5db9f,0xf0ce8b,0x9dbbff,0xd5a8f0,0x98dee7)

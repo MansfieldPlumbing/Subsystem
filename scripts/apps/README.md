@@ -1,17 +1,23 @@
 # Workspace apps
 
+The PSC ConsoleHost build includes Notepad and Cube in the new-tab dropdown.
+The builder compiles the admitted PowerPad document, caption and lexical declarations
+and the Cube Surface into CoreLib-only assemblies, and packages `Notepad.ps1`
+and `Cube.ps1` as their application entry scripts. The source for the generated
+Notepad script is `scripts/probes/graphics/Notepad.template.ps1`.
+
 Build the three apps in a fresh directory with PowerShell 7.7 from the repository root.
 
 ```powershell
 ./tools/New-WorkspaceApps.ps1 -PscPath ../psc/PSC.ps1 -PowerPadPath ../PowerPad/PowerPad.ps1 -OutputDirectory ./build/Apps
 ```
 
-Copy each generated script into the test app's `$env:PWSH_USER_SCRIPTS/Apps` directory. Open it from the dropdown in the tab strip. Files here are opt-in samples, separate from startup assets.
+Copy each generated script into the test app's `$env:PWSH_USER_SCRIPTS/Apps` directory to exercise an independent copy. The built-in Notepad and Cube are already available in a PSC ConsoleHost build. Other samples can be opened from the dropdown in the tab strip.
 
 - The generated Notepad.canvas.ps1 includes the PSC-compiled PowerPad document and lexer assembly. See tools/New-NotepadApp.ps1 for the source inputs and tools/Test-NotepadApp.ps1 for checks.
 - CanvasDemo.canvas.ps1 comes from scripts/CellCanvas.ps1 and scripts/probes/graphics/CanvasDemo.template.ps1 via tools/Test-GraphicsCanvas.ps1 -OutputPath. Choose a new output file.
 - [Clipping](../probes/graphics/Clipping.canvas.ps1) is already standalone.
-- [Cube](../graphics/Cube.ps1) is a Surface. Pass its source to setup.ps1 with -SurfacePath at build time.
+- [Cube](../graphics/Cube.ps1) is the compiled stock Surface. `-SurfacePath` continues to admit a separate diagnostic Surface.
 
 Edit the templates and regenerate the scripts when changing an adapter. Only open scripts you trust. They run in the host process.
 

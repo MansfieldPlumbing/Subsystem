@@ -435,6 +435,8 @@ $script:K = $null
 $script:Paint = [IntPtr]::Zero
 $script:PaintColor = $null
 $script:PaintSize = $null
+$script:Bridge = $null
+$script:BridgePaint = [IntPtr]::Zero
 $script:TextWidths = [Collections.Generic.Dictionary[ValueTuple[long,int,string],float]]::new()
 $script:TextCells = [Collections.Generic.Dictionary[float,ValueTuple[float,float]]]::new()
 
@@ -545,6 +547,62 @@ function Initialize-AndroidCanvas {
     $script:K.CreateFromFile = Get-JavaMethod $typeface 'createFromFile' '(Ljava/lang/String;)Landroid/graphics/Typeface;' -Static
     $script:K.TypefaceClass = $typeface
     [void](Invoke-JavaCall $script:Jni.CallObjectMethodA $script:Paint $script:K.SetTypeface @([IntPtr]$script:Monospace))
+    if ($PscInterop) { Initialize-CanvasBridge $paint ([int]$flag) }
+}
+
+function Initialize-CanvasBridge([IntPtr] $PaintClass,[int] $Flags) {
+    $assembly = [Reflection.Assembly]::Load('Pwsh.Workspace')
+    $type = $assembly.GetType('AndroidCanvasBridge',$false)
+    if (!$type) { return }
+    $bridge = [Activator]::CreateInstance($type)
+    $peer = [IntPtr]::Zero
+    try {
+        $local = Invoke-JavaCall $script:Jni.NewObjectA $PaintClass (Get-JavaMethod $PaintClass '<init>' '(I)V') @($Flags)
+        try { $peer = $script:Jni.NewGlobalRef.Invoke($script:JniEnv,$local); Assert-NoJavaException 'retain batch Paint' }
+        finally { Remove-JavaLocalRef $local }
+        if ($peer -eq [IntPtr]::Zero) { throw 'No batch Paint reference' }
+        Remove-JavaLocalRef (Invoke-JavaCall $script:Jni.CallObjectMethodA $peer $script:K.SetTypeface @($script:Monospace))
+        foreach ($name in 'CallVoidMethodA','CallObjectMethodA','CallIntMethodA','CallFloatMethodA','CallBooleanMethodA',
+            'NewString','DeleteLocalRef','ExceptionCheck','ExceptionDescribe','ExceptionClear') {
+            $field = $type.GetField($name)
+            $native = $script:Jni[$name]
+            # Bind the compiled delegate to the existing native delegate's Invoke method.
+            # This preserves its native calling convention and introduces no scriptblock per draw.
+            $field.SetValue($bridge,$native.GetType().GetMethod('Invoke').CreateDelegate($field.FieldType,$native))
+        }
+        foreach ($name in 'GetWidth','GetHeight','DrawColor') { $type.GetField($name).SetValue($bridge,$script:K[$name]) }
+        foreach ($name in 'DrawRect','DrawRoundRect','DrawCircle','DrawText','SetColor','SetTextSize','SetTypeface','MeasureText') {
+            $type.GetField($name+'Id').SetValue($bridge,$script:K[$name])
+        }
+        $bridge.SaveId=$script:K.Save
+        $bridge.RestoreToCountId=$script:K.RestoreToCount
+        $bridge.ClipRectId=$script:K.ClipRect
+        $bridge.TranslateId=$script:K.Translate
+        $bridge.Bind($script:JniEnv,$peer,$script:Monospace)
+        $script:Bridge=$bridge
+        $script:BridgePaint=$peer
+        Write-AndroidLog 'PSC compiled Canvas draw list bound'
+    }
+    catch {
+        $bridge.Dispose()
+        if ($peer -ne [IntPtr]::Zero) { $script:Jni.DeleteGlobalRef.Invoke($script:JniEnv,$peer) }
+        Write-AndroidLog ('Compiled Canvas binding unavailable: '+$_.Exception.Message) 6
+    }
+}
+
+function Close-CanvasBridge {
+    if ($script:Bridge) { $script:Bridge.Dispose(); $script:Bridge=$null }
+    if ($script:BridgePaint -ne [IntPtr]::Zero) {
+        $script:Jni.DeleteGlobalRef.Invoke($script:JniEnv,$script:BridgePaint)
+        $script:BridgePaint=[IntPtr]::Zero
+    }
+}
+
+function Test-CanvasDrawList { return $null -ne $script:Bridge }
+
+function Invoke-CanvasDrawList([IntPtr] $Canvas,$DrawList) {
+    if (!$script:Bridge) { throw 'Compiled Canvas binding is unavailable' }
+    $script:Bridge.Execute($Canvas,$DrawList)
 }
 
 function Get-CanvasSize {
@@ -882,6 +940,7 @@ function Register-ActivityDestroyHandler {
         param([IntPtr] $Activity)
         try { & $script:OnActivityDestroy }
         catch { try { Write-AndroidLog ('AndroidCanvas activity cleanup: ' + $_.Exception.Message) 6 } catch { } }
+        finally { try { Close-CanvasBridge } catch { Write-AndroidLog ('Canvas bridge cleanup: ' + $_.Exception.Message) 6 } }
     }
     $type = Get-NativeDelegateType ([void]) @([IntPtr])
     $script:ActivityDestroyCallback = [Management.Automation.LanguagePrimitives]::ConvertTo($handler, $type)
@@ -1515,5 +1574,5 @@ Export-ModuleMember -Function Connect-AndroidSurface, New-NativeFunction, Get-Na
     Add-CanvasPixels, Remove-CanvasPixels, Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,
     Invoke-CanvasFrame, Register-WindowDrawHandler, Register-ActivityDestroyHandler, Get-AndroidProcessBindings,
-    Test-CanvasHardware, Save-CanvasState,
+    Test-CanvasHardware, Test-CanvasDrawList, Invoke-CanvasDrawList, Save-CanvasState,
     Restore-CanvasState, Set-CanvasClip, Move-CanvasOrigin

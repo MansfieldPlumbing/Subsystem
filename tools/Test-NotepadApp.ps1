@@ -18,6 +18,7 @@ $colors=[Collections.Generic.List[int]]::new()
 try {
     $app=& $AppPath
     $s=$app.State
+    if ((& $app.Caption $s) -cne 'Untitled') { throw 'Initial PowerPad caption' }
     function Draw-Note { & $app.Draw $s 1 1080 2100 }
     function Type-Note($text) {
         foreach ($ch in $text.ToCharArray()) {
@@ -29,11 +30,13 @@ try {
     Draw-Note
     Type-Note ('$name = "Hello"'+"`n"+'# PowerPad')
     Draw-Note
-    if ($s.Doc.LineCount() -ne 2 -or $colors -notcontains 0xff9cdcfe -or $colors -notcontains 0xff78b66a) {throw 'Lexer or line index'}
+    if ($s.Doc.LineCount() -ne 2 -or $colors -notcontains 0xff9cdcfe -or $colors -notcontains 0xff6a9955) {throw 'Lexer or line index'}
+    if ((& $app.Caption $s) -cne '$name = "Hello"') { throw 'Typed PowerPad caption' }
     & $s.Action $s 'Select all'
     & $s.Action $s Replace 'replaced'
     & $s.Action $s Undo
     & $s.Action $s Save 'example.ps1'
+    if ((& $app.Caption $s) -cne 'example.ps1') { throw 'Saved PowerPad caption' }
     & $s.Action $s New
     & $s.Action $s Open 'example.ps1'
     if ($s.Doc.GetText(0,5) -cne '$name' -or $s.Doc.Modified()) {throw 'File round trip'}
