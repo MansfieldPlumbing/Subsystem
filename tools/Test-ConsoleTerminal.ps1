@@ -95,6 +95,10 @@ $model.Resize(1,1)
 [void]$t.Feed("a界b`e[?7lxy")
 Assert-Screen @('y')
 Assert-Value ($t.Key(20,0,0)) "`e[B" 'down'
+[void]$t.Feed("`e[?12l")
+Assert-Value $t.Blink $false 'steady cursor'
+[void]$t.Feed("`e[?12h")
+Assert-Value $t.Blink $true 'blinking cursor'
 Assert-Value ($t.Key(31,0,0x1000)) "`u{3}" 'ctrl c'
 Assert-Value ($t.Key(29,97,2)) "`ea" 'alt a'
 Assert-Value ($t.Key(67,0,0)) "`u{7f}" 'backspace'

@@ -129,7 +129,7 @@ Touch 2 640 290
 Touch 1 640 290
 if ($viewport.Offset -le 0 -or $tabs.Settings.Zoom -ne $zoom) { throw 'Drag activated a setting' }
 Show-WorkspaceSettings 1 0 100 700 800 100
-if ((Get-SettingsHit 50 145) -ne 10) { throw 'Scrolled content covered navigation' }
+if ((Get-SettingsHit 50 145) -ne -1) { throw 'Settings title must be inert' }
 Move-SettingsViewport 10000
 Show-WorkspaceSettings 1 0 100 700 800 100
 if ($viewport.Offset -ne $viewport.Limit -or 33 -notin $global:SettingsLayout.Command) { throw 'Unreachable last card' }
@@ -142,6 +142,8 @@ if ($viewport.Offset -ne 0) { throw 'Wheel scroll' }
 Show-WorkspaceSettings 1 0 100 700 800 100
 Touch 0 50 145
 Touch 1 50 145
+if ($tabs.Active -ne $tabs.Settings) { throw 'Unexpected title navigation' }
+$null=& $inputHandler @{Type='key';KeyCode=4;Action=1}
 if ($tabs.Active -ne $b) { throw 'Back lost origin' }
 foreach ($tab in $a,$b) {
     $tab.Model.StartTerminal()
@@ -152,7 +154,22 @@ foreach ($tab in $a,$b) {
 Key 92 0x1000
 Key 93 0x1001
 if ($b.Pty.Log -cne "`e[O" -or $a.Pty.Log -cne "`e[I") { throw 'Incorrect focus stream' }
-'PASS host tab drag, cancellation, keyboard move, stop race, compact and wide Settings, PTY focus'
+$global:ConsoleLayout=@{Left=10;Top=100;Width=900;KeyTop=800;KeyHeight=100;CellW=20}
+$terminal=$tabs.Active
+Arrange-Bar
+$terminal.Pty.Log=''
+foreach ($x in 60,160,260,360,460,560,660,760) { Touch 0 $x 850; Touch 1 $x 850 }
+Touch 0 60 850; Touch 1 160 850
+Touch 0 760 850; Touch 3 760 850
+Touch 0 910 850; Touch 1 910 850
+function Switch-ConsoleKeyboard { $script:toggles++ }
+function Show-WorkspaceKeyboard { throw 'Unexpected keyboard' }
+$script:toggles=0
+Touch 0 100 300; Touch 1 100 300
+Touch 0 860 850; Touch 1 860 850
+if ($script:toggles -ne 1) { throw 'Explicit keyboard toggle' }
+if ($terminal.Pty.Log -cne "`e`t`e[D`e[A`e[B`e[C`r`u{3}") { throw "PTY keys $([int[]][char[]]$terminal.Pty.Log)" }
+'PASS host tab drag, cancellation, keyboard move, stop race, compact and wide Settings, PTY focus and keys'
 # Exercise the actual strict-mode presenter including its first (empty) buffer.
 & {
     Set-StrictMode -Version 3

@@ -457,6 +457,7 @@ class ConsoleTerminal {
     hidden [bool] $PendingWrap
     hidden [bool] $Wrap = $true
     hidden [bool] $Visible = $true
+    [bool] $Blink = $true
     hidden [bool] $ApplicationCursor
     hidden [bool] $FocusReporting
     hidden [bool] $Bracketed
@@ -555,6 +556,7 @@ class ConsoleTerminal {
         switch ($number) {
             1 { $this.ApplicationCursor = $on }
             7 { $this.Wrap = $on; $this.PendingWrap = $false }
+            12 { $this.Blink = $on }
             25 { $this.Visible = $on }
             1004 { $this.FocusReporting = $on }
             2004 { $this.Bracketed = $on }

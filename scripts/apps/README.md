@@ -3,7 +3,7 @@
 Build the three apps in a fresh directory with PowerShell 7.7 from the repository root.
 
 ```powershell
-./tools/New-WorkspaceApps.ps1 -PscPath ../psc/PSC.ps1 -PowerPadPath ../codepad/PowerPad.ps1 -OutputDirectory ./build/Apps
+./tools/New-WorkspaceApps.ps1 -PscPath ../psc/PSC.ps1 -PowerPadPath ../PowerPad/PowerPad.ps1 -OutputDirectory ./build/Apps
 ```
 
 Copy each generated script into the test app's `$env:PWSH_USER_SCRIPTS/Apps` directory. Open it from the dropdown in the tab strip. Files here are opt-in samples, separate from startup assets.
@@ -14,3 +14,58 @@ Copy each generated script into the test app's `$env:PWSH_USER_SCRIPTS/Apps` dir
 - [Cube](../graphics/Cube.ps1) is a Surface. Pass its source to setup.ps1 with -SurfacePath at build time.
 
 Edit the templates and regenerate the scripts when changing an adapter. Only open scripts you trust. They run in the host process.
+
+## Use the phone
+
+Open the tab dropdown. **Save clipboard as script** creates a new UTF-8 file in
+`$env:PWSH_USER_SCRIPTS/Apps`. Choose the script separately to run it in
+its own tab. **Workspace** opens a PowerShell tab with the folder in `$Apps`.
+
+In Notepad use **File → Save as script…** to give a script a name and add it
+to the tab menu. **Open script…** reads a regular script without executing it.
+**Save** updates that document. Ordinary **Save as…** targets Notes. Canvas
+apps and drafts stay out of the script chooser.
+
+## Transfer from a computer
+
+For a debuggable build, specify the installed application ID. Each package
+has separate private storage. The sender checks SHA-256 before publishing,
+leaves existing files alone unless given `-Replace`, and never launches code.
+Reopen the tab menu to refresh. Close and reopen a previously loaded app to
+use an updated version.
+
+```powershell
+./tools/Send-WorkspaceApp.ps1 -Package dev.mansfieldplumbing.pwsh.fileslab -Path ./build/Apps/Notepad.canvas.ps1
+```
+
+## Bundle a terminal program
+
+Acquire the pinned Yazi archive and pass the resulting path and digest
+directly to the ARM64 builder, along with your usual signing and output options.
+
+```powershell
+$tool = ./tools/Get-MuslTool.ps1 -Yazi -Directory (Join-Path $env:TEMP pwsh-tools)
+./setup.ps1 -Console -Step 9 -Architecture arm64 -Startup ConsoleHost -PscPath ../PSC/PSC.ps1 @tool
+```
+
+For another tool, replace `-Yazi` with `-Name`, `-Uri`, `-Sha256` (download
+digest) and optionally `-Entry` (exact ZIP member). Check redistribution
+terms before sharing. The builder checks the executable. A static ARM64
+ELF may still require unavailable Linux services, commands or fonts.
+
+**Files · yazi** starts in the private scripts folder. Use ↑ and ↓ to
+select, → to enter a directory, ← to go up and **ABC** to type.
+**Hide** returns the keyboard space to the terminal. **^C** sends the
+interrupt character. Android Back exits Settings. The Android process
+uses a Unix PTY. The local Windows pipe test in `tools/Test-LocalPSRP.ps1`
+checks remoting independently of the terminal and starts no network listener.
+
+## Windows terminal qualification
+
+Run `./tools/Test-WindowsPty.ps1` in an attached 64-bit Windows PowerShell
+7.7 console with no redirected streams. Import `modules/WindowsPty.psm1`
+for Windows and use `modules/ConsoleNative.psm1` with the Android host's
+process bindings on Android. Both expose Start, Resize, Send, Receive and
+Stop operations for PwshPty. The Windows name resolves an executable.
+Android resolves an installer-packaged tool. The Windows test drives a real
+pwsh child through ConPTY. It does not qualify a desktop UI or an SMA PSHost.

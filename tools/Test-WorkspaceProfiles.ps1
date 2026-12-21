@@ -14,6 +14,12 @@ $tree=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$null,[ref
 $entry=$tree.EndBlock.Statements.Where({$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'global:Open-ConsoleTab'})
 . ([scriptblock]::Create($entry[0].Extent.Text))
 try {
+    $sample=Get-WorkspaceProfiles $root.FullName (Join-Path $root.FullName Profile.ps1) @('yazi','tool')
+    $text='throw "must not execute on discovery"'
+    $saved=$ConsoleTabs.SaveScript($root.FullName,$text)
+    $discovered=$ConsoleTabs.Apps($root.FullName)
+    if ($discovered.Length -ne 1 -or $discovered[0].Name -cne $saved -or [IO.File]::ReadAllText($discovered[0].FullName) -cne $text) { throw 'Script import' }
+    if ($sample.Shells['pty/yazi'].Arguments[0] -cne $root.FullName -or $sample.Shells['pty/tool'].Arguments.Length) {throw 'PTY startup arguments'}
     foreach ($name in 'Dev','Writing') {
         $dir=$root.CreateSubdirectory("Profiles/$name")
         [IO.File]::WriteAllText((Join-Path $dir.FullName 'Profile.ps1'),'$global:identity = $PROFILE')

@@ -59,13 +59,14 @@ foreach ($f in [IO.Directory]::GetFiles($files)) {
     if ([IO.Path]::GetFileName($f) -eq 'Profile.ps1') { $legacy=$f; break }
 }
 $global:Profiles=Get-WorkspaceProfiles $env:PWSH_USER_SCRIPTS $legacy $global:WorkspaceTools
+[void][IO.Directory]::CreateDirectory([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,'Apps'))
 $global:PROFILE=$global:Profiles.Shells['PowerShell'].Path
 function global:Open-ConsoleTab([string]$Id) {
     if (!$Id) { $Id=$global:Profiles.Default }
     $profileEntry=$global:Profiles.Shells[$Id]
     if (!$profileEntry) { throw 'Unavailable profile' }
     if ($profileEntry.Tool) {
-        Add-TerminalTab $global:ConsoleTabs $profileEntry.Tool
+        Add-TerminalTab $global:ConsoleTabs $profileEntry.Tool -ArgumentList $profileEntry.Arguments
         Start-LooperTimer -Name Terminal -Milliseconds 25
         return
     }
@@ -131,7 +132,7 @@ function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string]
     $global:SettingsViewport=$null
     $previous = $global:ConsoleTabs.Active
     $global:TabPress = $null
-    if ($global:EditorTab) { Hide-WorkspaceKeyboard }
+    if ($global:EditorTab -or $global:ConsoleKeyboard) { Hide-WorkspaceKeyboard }
     $global:AppMenu = $null
     Stop-LooperTimer
     $global:G.Mode = 'done'
@@ -233,9 +234,7 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
             Add-CanvasRect $Canvas $a ($bottom-0.04*$u) $r $bottom $accent
         }
     }
-    Add-CanvasText $Canvas '←' ($x+0.1*$u) ($Top+0.75*$u) (0.5*$u) $fg -Typeface $font
-    & $addHit $x $Top ($x+$u) ($Top+$u) 10
-    Add-CanvasText $Canvas 'Settings' ($x+1.02*$u) ($Top+0.76*$u) (0.51*$u) $fg -Typeface $font
+    Add-CanvasText $Canvas 'Settings' ($x+0.1*$u) ($Top+0.76*$u) (0.51*$u) $fg -Typeface $font
     $navWidth = if ($wide) { 4*$u } else { 1.06*$u }
     $icons=@('◐','⌨','▤','◎')
     Add-CanvasRect $Canvas ($x-0.2*$u) $clipTop ($x+$navWidth) $clipEnd 0xff292929
@@ -389,7 +388,6 @@ function global:Invoke-SettingsAction([int] $Command) {
     $prefs = $global:ConsoleTabs.Settings
     $global:SettingsPress = -1
     $v=$global:SettingsViewport
-    if ($Command -eq 10) { Switch-ConsoleTab 2; return }
     if ($Command -in 30..33) {
         $v.Expanded=if ($v.Expanded -eq $Command) {0} else {$Command}
         $v.Offset=$v.Anchors[3]+1.42*$v.Unit*($Command-30)
@@ -433,6 +431,7 @@ function global:Open-AppMenu {
     }
     $new.Add(@{Text='Settings';Action=4;Shortcut='Ctrl+,'})
     $new.Add(@{Text='Workspace';Action=5;Data=$global:WorkspaceScript;Shortcut='Script'})
+    $new.Add(@{Text='Save clipboard as script';Action=10;Shortcut='Apps'})
     if ($tabs.Surface) { $new.Add(@{Text=$tabs.Surface.Labels.Invoke()[0];Action=9;Shortcut='App'}) }
     foreach ($file in ($tabs.Apps($env:PWSH_USER_SCRIPTS) | Sort-Object Name)) {
         $canvas=$file.Name.EndsWith('.canvas.ps1',[StringComparison]::Ordinal)
@@ -546,6 +545,18 @@ function global:Invoke-AppMenuInput($Event) {
             5 { Switch-ConsoleTab 5 -Script $entry.Data }
             6 { Switch-ConsoleTab 6 -Tool $entry.Data }
             7 { Switch-ConsoleTab 7 -Target $entry.Data }
+            10 {
+                try {
+                    $name=$global:ConsoleTabs.SaveScript($env:PWSH_USER_SCRIPTS,(Get-AndroidClipboard))
+                    Open-AppMenu
+                    $global:AppMenu.New.Insert(0,@{Text="Saved $name";Shortcut='OK';Action=11})
+                } catch {
+                    $m.New.Insert(0,@{Text='Could not save script. Check clipboard.';Shortcut='OK';Action=11})
+                    $m.First=0;$m.Focus=-1
+                }
+                Request-WindowDraw
+            }
+            11 { Open-AppMenu }
             default { Switch-ConsoleTab $entry.Action }
         }
     }
@@ -559,12 +570,24 @@ Register-WindowDrawHandler {
     $size = Get-CanvasSize $Canvas
     $inset = Get-SystemBarInsets -Keyboard
     $global:KeyboardInset = $inset.Bottom
+    if ($global:ConsoleTabs.Active.Pty) {
+        $global:KeyboardVisible = $inset.Bottom -gt (Get-SystemBarInsets).Bottom
+    } else { $global:KeyboardVisible=$false }
     $tabs = $global:ConsoleTabs
     if (!$tabs.Layout($size.Width,$size.Height,$inset.Left,$inset.Top,$inset.Right,$inset.Bottom)) { return }
     $areaW = $tabs.ContentWidth; $areaH = $tabs.ContentHeight
     $bar = $tabs.BarHeight
     $gridTop = $tabs.ContentTop
     $settingsOpen = $tabs.Active -eq $tabs.Settings
+    if ($tabs.Active.Pty -and $global:CursorOwner -ne $tabs.Active) {
+        Hide-WorkspaceKeyboard
+    }
+    if ($global:CursorOwner -ne $tabs.Active) {
+        $global:CursorOwner=$tabs.Active
+        $global:CursorOff=$false
+        $global:CursorTicks=0
+        Stop-LooperTimer -Name Cursor
+    }
     $id=$tabs.Active.ProfileId
     $scheme=$global:Profiles.Schemes[(Get-ProfileChoice $global:Profiles $id Schemes)]
     $syntax=$global:Profiles.Syntax[(Get-ProfileChoice $global:Profiles $id Syntax)]
@@ -676,6 +699,24 @@ Register-WindowDrawHandler {
     if ($null -eq $global:ConsoleTextSize) { $global:ConsoleTextSize = [float]([Math]::Min($size.Width, $size.Height) / 30 * $tabs.Settings.Zoom / 100) }
     $textSize = [float]$global:ConsoleTextSize
     $cell = Get-TextCell $textSize
+    if ($tabs.Active.Pty -and $areaH -gt 3*$cell.Height) {
+        $keys=[Math]::Min([double]$bar,$areaH/4.0)
+        $areaH-=$keys
+        $keyTop=$gridTop+$areaH
+        $global:ConsoleLayout.KeyTop=$keyTop
+        $global:ConsoleLayout.KeyHeight=$keys
+        $step=$areaW/$tabs.TerminalLabels.Length
+        $fontSize=[Math]::Min(0.34*$keys,0.31*$step)
+        for ($i=0;$i -lt $tabs.TerminalLabels.Length;$i++) {
+            $x=$inset.Left+$step*$i
+            $label=$tabs.TerminalLabels[$i]
+            if ($label -eq 'ABC' -and $global:KeyboardVisible) { $label='Hide' }
+            $width=Measure-CanvasText $label -Size $fontSize -Typeface $global:TabFont
+            $color=if ($global:G.Mode -eq 'terminalKey' -and $global:G.Key -eq $i) {0xff505050} else {$tabs.Settings.CardColor}
+            Add-CanvasRoundRect $Canvas ($x+2) ($keyTop+2) ($x+$step-2) ($keyTop+$keys-2) (0.1*$keys) $color
+            Add-CanvasText $Canvas $label ($x+($step-$width)/2) ($keyTop+$keys/2+0.34*$fontSize) $fontSize $tabs.Settings.LabelColor -Typeface $global:TabFont
+        }
+    }
     # The grid always fits the visible area: whole cells only, nothing off the surface, no scroll bars.
     $cols = [Math]::Max(1, [int][Math]::Floor($areaW / $cell.Width)); $rows = [Math]::Max(1, [int][Math]::Floor($areaH / $cell.Height))
     $m = $global:ConsoleTabs.Active.Model
@@ -699,7 +740,17 @@ Register-WindowDrawHandler {
             Add-CanvasText $Canvas $op.Text -X $x -Y ([float]($y + 0.8 * $ch)) -Size $textSize -Color (ConvertTo-CanvasColor $op.Fg)
         }
     }
-    if ($cursor.Visible) {
+    # A bounded blink sequence settles visible, without a permanent redraw loop.
+    $canBlink=$cursor.Visible -and !$global:AppMenu -and (!$m.Terminal -or ($m.Terminal.Blink -and $tabs.Active.Busy()))
+    if (!$canBlink -or $global:CursorCol -ne $cursor.Col -or $global:CursorRow -ne $cursor.Row) {
+        $global:CursorOff=$false
+        $global:CursorTicks=0
+        $global:CursorCol=$cursor.Col
+        $global:CursorRow=$cursor.Row
+    }
+    if ($canBlink -and $global:CursorTicks -lt 10) { Start-LooperTimer -Name Cursor -Milliseconds 530 }
+    else { Stop-LooperTimer -Name Cursor }
+    if ($cursor.Visible -and !$global:CursorOff) {
         $cx=$inset.Left+$cursor.Col*$cw
         $cy=$gridTop+$cursor.Row*$ch
         Add-CanvasRect $Canvas $cx $cy ($cx+[Math]::Max(2.0,$cw/9.0)) ($cy+$ch) (ConvertTo-CanvasColor $scheme[2])
@@ -750,6 +801,13 @@ function global:Get-ConsoleCell([float] $X, [float] $Y) {
     @([int][Math]::Floor(($Y - $l.Top) / $l.CellH), [int][Math]::Floor(($X - $l.Left) / $l.CellW))
 }
 # PowerPad Step-TouchCoast, on the owning looper. No timer when idle.
+Register-LooperTimer -Name Cursor -OnElapsed {
+    if ($global:CursorOwner -eq $global:ConsoleTabs.Active -and !$global:AppMenu) {
+        $global:CursorOff=!$global:CursorOff
+        $global:CursorTicks++
+        Request-WindowDraw
+    }
+}
 Register-LooperTimer -Name SettingsCoast -OnElapsed {
     $v=$global:SettingsViewport
     if (!$v -or $v.Capture -or !$v.Speed -or $global:ConsoleTabs.Active -ne $global:ConsoleTabs.Settings) { return }
@@ -899,7 +957,7 @@ Register-LooperTimer -Name Editor -OnElapsed {
     catch { Hide-WorkspaceKeyboard; Write-AndroidLog 'IME input failed' }
 }
 function global:Switch-ConsoleKeyboard {
-    if ($global:ConsoleKeyboard) { Hide-WorkspaceKeyboard } else { Show-WorkspaceKeyboard }
+    if ($global:ConsoleKeyboard -or $global:KeyboardVisible) { Hide-WorkspaceKeyboard } else { Show-WorkspaceKeyboard }
     if ($global:ConsoleTabs.Settings.Haptics) { Invoke-HapticFeedback }
 }
 
@@ -928,6 +986,7 @@ $global:G.LastTapTicks = 0L; $global:G.LastTapX = 0.0; $global:G.LastTapY = 0.0;
 Register-InputHandler -Handle {
     param($Event)
     $g = $global:G; $l = $global:ConsoleLayout
+    $tab = $global:ConsoleTabs.Active
     if ($global:AppMenu) { return Invoke-AppMenuInput $Event }
     $settingsOpen = $global:ConsoleTabs.Active -eq $global:ConsoleTabs.Settings
     if (!$settingsOpen) { $m = $global:ConsoleTabs.Active.Model }
@@ -1108,7 +1167,7 @@ Register-InputHandler -Handle {
                 }
                 elseif ($target -eq $tabs.Settings) { Switch-ConsoleTab 4 }
                 elseif ($target -ne $tabs.Active) { Switch-ConsoleTab 7 -Target $target }
-                elseif (!$settingsOpen) { Switch-ConsoleKeyboard }
+                elseif (!$settingsOpen -and !$target.Pty) { Switch-ConsoleKeyboard }
             }
         }
         return $true
@@ -1169,6 +1228,23 @@ Register-InputHandler -Handle {
         return $true
     }
     if ($m.Terminal) {
+        if ($g.Mode -eq 'terminalKey' -or ($l.KeyHeight -and $Event.Action -eq 0 -and $Event.Y -ge $l.KeyTop)) {
+            $hit=$global:ConsoleTabs.TerminalHit(($Event.X-$l.Left),($Event.Y-$l.KeyTop),$l.Width,$l.KeyHeight)
+            if ($Event.Pointers -gt 1 -or $Event.Action -eq 3) { $g.Mode='done' }
+            elseif ($Event.Action -eq 0) { $g.Mode='terminalKey';$g.Key=$hit }
+            elseif ($hit -ne $g.Key) { $g.Mode='done' }
+            elseif ($Event.Action -eq 1) {
+                $g.Mode='done'
+                if ($hit -ge 0 -and $tab.Busy()) {
+                    $code=$global:ConsoleTabs.TerminalCodes[$hit]
+                    if (!$code) { Switch-ConsoleKeyboard; return $true }
+                    $meta=if ($code -eq 31) { 0x1000 } else { 0 }
+                    Send-PwshPty $tab.Pty ($m.Terminal.Key($code,0,$meta))
+                }
+            }
+            $global:ConsoleDirty=$true
+            return $true
+        }
         if ($Event.Action -eq 0) {
             $g.Mode = 'pending'
             $g.X = $Event.X; $g.Y = $Event.Y
@@ -1177,7 +1253,6 @@ Register-InputHandler -Handle {
         elseif ($Event.Action -eq 1 -and $g.Mode -eq 'pending') {
             Stop-LooperTimer
             $g.Mode = 'done'
-            Show-WorkspaceKeyboard
         }
         elseif ($Event.Action -eq 3 -or $Event.Pointers -gt 1 -or
             [Math]::Abs($Event.X-$g.X) + [Math]::Abs($Event.Y-$g.Y) -gt $l.CellW) {

@@ -283,6 +283,15 @@ class ConsoleTabs : TabStrip {
     [float] $BarHeight
     [float] $MenuWidth
 
+    # The same edges drive painting and release. Translate through the existing
+    # terminal key operation so application cursor mode is respected.
+    [string[]] $TerminalLabels = @('Esc','Tab','←','↑','↓','→','Enter','^C','ABC')
+    [int[]] $TerminalCodes = @(111,61,21,19,20,22,66,31,0)
+    [int] TerminalHit([double] $X,[double] $Y,[double] $Width,[double] $Height) {
+        if ($X -lt 0 -or $Y -lt 0 -or $X -ge $Width -or $Y -ge $Height) { return -1 }
+        return [int][Math]::Floor(($X / $Width) * $this.TerminalCodes.Length)
+    }
+
     # Pixel deltas can be fractional on scaled surfaces. Keep the two
     # independent products separate so the caller decides when to take sqrt.
     static [double] DistanceSquared([double] $x, [double] $y, [double] $otherX, [double] $otherY) {
@@ -313,6 +322,22 @@ class ConsoleTabs : TabStrip {
         $this.ContentHeight = [float]$h - $this.BarHeight
         $this.Arrange($this.ContentWidth - $this.MenuWidth, $this.BarHeight)
         return $true
+    }
+
+    # Write a new, inert script. Only a later explicit tab selection executes it.
+    [string] SaveScript([string] $Root, [string] $Text) {
+        if (!$Root -or [string]::IsNullOrWhiteSpace($Text) -or $Text.Length -gt 1048576 -or $Text.Contains([char]0)) {
+            throw 'Use plain script text up to 1 Mi characters.'
+        }
+        $folder = [IO.Directory]::CreateDirectory([IO.Path]::Combine($Root,'Apps'))
+        if ($folder.LinkTarget) { throw 'Linked Apps directory' }
+        $name='Script-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')+'.ps1'
+        $path=[IO.Path]::Combine($folder.FullName,$name)
+        $bytes=[Text.Encoding]::UTF8.GetBytes($Text)
+        $stream=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length) }
+        finally { $stream.Dispose() }
+        return $name
     }
 
     [IO.FileInfo[]] Apps([string] $Root) {

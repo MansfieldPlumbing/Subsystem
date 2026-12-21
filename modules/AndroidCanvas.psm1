@@ -86,6 +86,12 @@ function Get-NativeExport {
 }
 
 $I = [IntPtr]
+# The Windows terminal shares the typed native-call binder. Never load
+# bionic or touch Android view state when acquiring it on the desktop.
+if ($IsWindows) {
+    Export-ModuleMember -Function New-NativeFunction, Get-NativeExport
+    return
+}
 $script:LogWrite = Get-NativeExport 'liblog.so' '__android_log_write' ([int]) @([int], $I, $I)
 function Write-AndroidLog {
     param([Parameter(Mandatory)][string] $Text, [int] $Priority = 4, [string] $Tag = 'Pwsh')

@@ -43,6 +43,19 @@ try {
         if (!$s.Options.Count) { throw 'Missing menu' }
     }
     'PASS Notepad typing, PowerPad lexer, undo, save, new, reopen and File/Edit/View'
+    & $s.Action $s 'Save as script…'
+    & $s.Action $s Save 'Hello'
+    $path=Join-Path $dir.FullName Apps/Hello.ps1
+    if (!$s.IsScript -or [IO.File]::ReadAllText($path) -cne $s.Original) { throw 'Apps save' }
+    & $s.Action $s New
+    & $s.Action $s 'Open script…'
+    if ($s.Files.Count -ne 1 -or $s.Files[0] -cne 'Hello.ps1') { throw 'Apps list' }
+    & $s.Action $s Open $s.Files[0]
+    if (!$s.IsScript -or $s.Doc.GetText(0,5) -cne '$name') { throw 'Apps open' }
+    & $s.Action $s 'Save as script…'
+    & $s.Action $s Save 'Hello'
+    if ($s.Message -notlike 'Name in use*') { throw 'Overwrote existing script' }
+    'PASS Notepad Apps publish, discover, reopen and refuse overwrite'
     & $s.Action $s New
     Draw-Note
     Type-Note 'aXpha ALPHA'

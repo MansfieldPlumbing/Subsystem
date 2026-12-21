@@ -5,12 +5,15 @@ $image=[Reflection.Assembly]::Load($bytes)
 $type=$image.GetType('PowerPadDocument',$true)
 $lexer=$image.GetType('PowerPadPowerShellLexer',$true)
 $folder=[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,'Notes'))
+$apps=[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,'Apps'))
+if ($folder.LinkTarget -or $apps.LinkTarget) { throw 'Linked workspace folder' }
 $s=@{
+    Apps=$apps;IsScript=$false;OpenScript=$false;SaveScript=$false
     Type=$type; Lexer=$lexer; Doc=$type::new(''); Folder=$folder
     Tokens=[Activator]::CreateInstance($lexer.GetMethod('Scan').GetParameters()[2].ParameterType)
     Palette=@{Variable=0xff9cdcfe;String=0xffce9178;Comment=0xff78b66a;Keyword=0xffc586c0;Number=0xffb5cea8;Operator=0xffd4d4d4;Type=0xff4ec9b0;Command=0xffdcdcaa}
     Menus=@('File','Edit','View'); Items=@{
-        File=@('New','Open…','Save','Save as…')
+        File=@('New','Open…','Save','Save as…','Open script…','Save as script…')
         Edit=@('Undo','Redo','Cut','Copy','Paste','Select all','Find…')
         View=@('Zoom in','Zoom out','Reset zoom','Line numbers','Status bar','PowerShell colors')
     }
@@ -18,16 +21,19 @@ $s=@{
     Reveal=$true;Message='';Animating=$false;Cache=@{};Page=0;Draft='';FindQuery=''
 }
 $s.Load={
-    param($s,$name)
+    param($s,$name,[bool]$scriptFile=$false)
     $text=''
     if ($name) {
-        $file=[IO.FileInfo]::new([IO.Path]::Combine($s.Folder.FullName,$name))
+        $parent=if ($scriptFile) { $s.Apps } else { $s.Folder }
+        $file=[IO.FileInfo]::new([IO.Path]::Combine($parent.FullName,$name))
         if (!$file.Exists -or $file.LinkTarget -or $file.Length -gt 1048576) { throw 'File unavailable or larger than 1 MB' }
         $text=[IO.File]::ReadAllText($file.FullName,[Text.UTF8Encoding]::new($false,$true)).Replace("`r`n","`n").Replace("`r","`n")
     }
     $t=$s.Type
     $s.Doc=$t::new($text)
     $s.Name=$name
+    $s.IsScript=$scriptFile
+    $s.SaveScript=$s.OpenScript=$false
     $s.Original=$text
     $s.Pos=$s.Anchor=$s.First=$s.Left=0
     $s.Cache=@{}
@@ -44,19 +50,32 @@ $s.Action={
     $len=[Math]::Abs($s.Pos-$s.Anchor)
     switch ($cmd) {
         'New' { & $s.Load $s '';return }
-        'Open…' {
-            $s.Files=@($s.Folder.EnumerateFiles() | Where-Object { !$_.LinkTarget -and $_.Extension -in '.txt','.ps1' } | Sort-Object LastWriteTimeUtc -Descending | ForEach-Object Name)
-            if (!$s.Files.Count) { $s.Message='No notes yet';return }
+        { $_ -in 'Open…','Open script…' } {
+            $s.OpenScript=$cmd -eq 'Open script…'
+            $parent=if ($s.OpenScript) { $s.Apps } else { $s.Folder }
+            $s.Files=@($parent.EnumerateFiles() | Where-Object {
+                !$_.LinkTarget -and !$_.Name.StartsWith('.') -and
+                $(if ($s.OpenScript) { $_.Extension -ceq '.ps1' -and !$_.Name.EndsWith('.canvas.ps1') } else { $_.Extension -in '.txt','.ps1' })
+            } | Sort-Object LastWriteTimeUtc -Descending | ForEach-Object Name)
+            if (!$s.Files.Count) { $s.Message=if ($s.OpenScript) {'No scripts in Apps'} else {'No notes yet'};return }
             $s.Page=0;$s.Menu='Open';return
         }
-        'Open' { & $s.Load $s $value;return }
-        'Save as…' { $s.Menu='Name';$s.Entry='';Show-SoftKeyboard;return }
+        'Open' { & $s.Load $s $value $s.OpenScript;return }
+        { $_ -in 'Save as…','Save as script…' } {
+            $s.SaveScript=$cmd -eq 'Save as script…'
+            $s.Menu='Name';$s.Entry='';Show-SoftKeyboard;return
+        }
         'Save' {
             if (!$s.Name -and !$value) { & $s.Action $s 'Save as…';return }
             $name=if ($value) { $value } else { $s.Name }
             if ($name -notmatch '^[\p{L}\p{N}_ -][\p{L}\p{N}_ .-]{0,70}$') { $s.Message='Choose a simple file name';return }
-            if ($name -notmatch '\.(ps1|txt)$') { $name+='.txt' }
-            $file=[IO.FileInfo]::new([IO.Path]::Combine($s.Folder.FullName,$name))
+            $publish=if ($value) { $s.SaveScript } else { $s.IsScript }
+            if ($publish) {
+                $name=($name -replace '\.ps1$','')+'.ps1'
+                if ($name -match '\.canvas\.ps1$') { $s.Message='Choose a regular script name';return }
+            } elseif ($name -notmatch '\.(ps1|txt)$') { $name+='.txt' }
+            $parent=if ($publish) { $s.Apps } else { $s.Folder }
+            $file=[IO.FileInfo]::new([IO.Path]::Combine($parent.FullName,$name))
             if ($file.LinkTarget -or ($file.Exists -and ($value -or [IO.File]::ReadAllText($file.FullName).Replace("`r`n","`n").Replace("`r","`n") -cne $s.Original))) {
                 $s.Message='Name in use or changed. Save as a new name.';return
             }
@@ -65,7 +84,10 @@ $s.Action={
             [IO.File]::WriteAllText($temp,$text)
             [IO.File]::Move($temp,$file.FullName,(!$value))
             if ($s.Draft) { [IO.File]::Delete($s.Draft);$s.Draft='' }
-            $s.Original=$text;$s.Name=$name;$d.MarkSaved();$s.Message='Saved';return
+            $s.IsScript=$publish;$s.SaveScript=$false
+            $s.Original=$text;$s.Name=$name;$d.MarkSaved()
+            $s.Message=if ($publish) {'Saved in Apps. Open from New tab.'} else {'Saved'}
+            return
         }
         'Select all' { $s.Anchor=0;$s.Pos=$d.Length;$s.Reveal=$true;return }
         'Find…' { $s.Menu='Find';$s.Entry=$s.FindQuery;Show-SoftKeyboard;return }
@@ -212,7 +234,10 @@ $s.Draw={
     if (!$s.Menu) {return}
     $s.Mx=[Math]::Max(0,[array]::IndexOf($s.Menus,$s.Menu))*1.47*$u
     $items=$s.Items[$s.Menu]
-    if ($s.Menu -eq 'Name') { $items=@("Name: $($s.Entry)│",'Save','Cancel') }
+    if ($s.Menu -eq 'Name') {
+        $where=if ($s.SaveScript) {'Apps'} else {'Notes'}
+        $items=@("$where / $($s.Entry)│",'Save','Cancel')
+    }
     if ($s.Menu -eq 'Find') { $items=@("Find: $($s.Entry)│",'Find','Cancel') }
     if ($s.Menu -eq 'Open') {
         $items=@($s.Files | Select-Object -Skip $s.Page -First 5)

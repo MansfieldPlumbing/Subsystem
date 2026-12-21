@@ -12,7 +12,13 @@ function Get-WorkspaceProfiles([string]$Root,[string]$Legacy,[string[]]$Tools) {
         $shells[$folder.Name]=@{Name=$folder.Name;Path=$path}
     }
     foreach ($tool in $Tools) {
-        if ($tool) { $shells["pty/$tool"]=@{Name=$tool;Tool=$tool} }
+        if (!$tool) { continue }
+        $entry=@{Name=$tool;Tool=$tool;Arguments=[string[]]@()}
+        if ($tool -ceq 'yazi') {
+            $entry.Name='Files · yazi'
+            $entry.Arguments=[string[]]@([IO.Path]::GetFullPath($Root))
+        }
+        $shells["pty/$tool"]=$entry
     }
     $state=@{Shells=$shells;Default='PowerShell';Edit='Defaults';Overrides=@{};Root=$dir.FullName
         Path=[IO.Path]::Combine($dir.FullName,'appearance.txt');Schemes=[ordered]@{};Syntax=[ordered]@{}}

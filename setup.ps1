@@ -3272,14 +3272,29 @@ function New-ManagedHostAssemblyBytes {
         }
         $importExpressions += (& $mark 'COMMANDS verified')
         $importCommands = New-ClrBlock @() $importExpressions
+        # NativeActivity re-enters Run on the Android main thread. SMA's
+        # resolver lives for the entire process, unlike the activity runspace.
+        # Publish success only after initialization, and keep this method off
+        # the Settings-first path so it does not pull SMA into early startup.
+        $resolverReady = $nativeHostType.DefineField('ResolverReady',[bool],[Reflection.FieldAttributes]'Private,Static')
+        $ensureResolver = $nativeHostType.DefineMethod('EnsureResolver',[Reflection.MethodAttributes]'Private,Static,HideBySig',[void],[type[]]@())
+        $il = $ensureResolver.GetILGenerator()
+        $done = $il.DefineLabel()
+        $il.Emit([Reflection.Emit.OpCodes]::Ldsfld,$resolverReady)
+        $il.Emit([Reflection.Emit.OpCodes]::Brtrue,$done)
+        $il.Emit([Reflection.Emit.OpCodes]::Call,[AppContext].GetProperty('BaseDirectory').GetMethod)
+        $il.Emit([Reflection.Emit.OpCodes]::Call,[Management.Automation.PowerShellAssemblyLoadContextInitializer].GetMethod(
+            'SetPowerShellAssemblyLoadContext',[type[]]@([string])))
+        $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_1)
+        $il.Emit([Reflection.Emit.OpCodes]::Stsfld,$resolverReady)
+        $il.MarkLabel($done)
+        $il.Emit([Reflection.Emit.OpCodes]::Ret)
         $try = New-ClrBlock @() @(
             [Linq.Expressions.Expression]::IfThen(
                 [Linq.Expressions.Expression]::Equal($nativeActivity, [Linq.Expressions.Expression]::Default([IntPtr])),
                 [Linq.Expressions.Expression]::Throw((New-ClrNew ([ArgumentNullException].GetConstructor([type[]]@([string]))) @(
                     (New-ClrConstant 'nativeActivity' ([string])))))),
-            (New-StaticCall ([Management.Automation.PowerShellAssemblyLoadContextInitializer].GetMethod(
-                'SetPowerShellAssemblyLoadContext', [Reflection.BindingFlags]'Public,Static', $null, [type[]]@([string]), $null)) @(
-                (New-ClrProperty $null (Get-ExactProperty ([AppContext]) 'BaseDirectory')))),
+            (New-StaticCall $ensureResolver),
             (& $mark 'GATE2B managed resolution complete'),
             (& $mark 'GATE2C CreateDefault2'),
             (New-ClrAssign $issVar (New-StaticCall (Get-ExactMethod ([Management.Automation.Runspaces.InitialSessionState]) 'CreateDefault2' @()))),
