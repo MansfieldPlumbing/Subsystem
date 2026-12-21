@@ -76,6 +76,10 @@ param(
     # refuses to upgrade an installed app whose signer changed.
     [string] $SigningKeyPath = '',
 
+    # Explicit local test identity, admitted only for a debuggable preview.
+    [ValidatePattern('^[0-9A-Fa-f]{64}$')]
+    [string] $DiagnosticSigningCertificateSha256,
+
     # Accept the printed write plan without a prompt. Required for unattended
     # runs that do not pass every location explicitly.
     [switch] $AcceptWritePlan,
@@ -149,6 +153,9 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
 }
 
 if ($PixelAppPath) { $SettingsFirst = $true }
+if ($DiagnosticSigningCertificateSha256 -and (!$SideBySide -or !$Debuggable -or !$SigningKeyPath)) {
+    throw '-DiagnosticSigningCertificateSha256 requires -SideBySide, -Debuggable and an explicit -SigningKeyPath.'
+}
 if ($SettingsFirst -and (!$PscPath -or $Startup -cne 'ConsoleHost' -or $Architecture -cne 'arm64')) {
     throw '-SettingsFirst requires ARM64 ConsoleHost with -PscPath.'
 }
@@ -466,6 +473,9 @@ $script:RepositoryRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
 # The one place inside the repository this script writes. .gitignore excludes it.
 $script:BuildDirectory = Join-Path $script:RepositoryRoot 'build'
 $script:SigningCertificateSha256 = '53F8B8B387CCDCB696A666625018CEF0554836D133E2FF0B5D356EA74D70E42C'
+if ($DiagnosticSigningCertificateSha256) {
+    $script:SigningCertificateSha256 = $DiagnosticSigningCertificateSha256.ToUpperInvariant()
+}
 $script:ApprovedWriteRoots = [System.Collections.Generic.List[string]]::new()
 $script:WrittenFiles = [System.Collections.Generic.List[object]]::new()
 $script:LibRestoreDirectory = $null
