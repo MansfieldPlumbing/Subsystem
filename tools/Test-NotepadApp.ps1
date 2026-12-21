@@ -38,5 +38,22 @@ try {
         if (!$s.Options.Count) { throw 'Missing menu' }
     }
     'PASS Notepad typing, PowerPad lexer, undo, save, new, reopen and File/Edit/View'
+    & $s.Action $s New
+    Draw-Note
+    Type-Note 'aXpha ALPHA'
+    $s.Anchor=1;$s.Pos=2
+    & $s.Action $s Replace 'l'
+    $s.Anchor=0;$s.Pos=0
+    & $s.Action $s 'Find…'
+    Type-Note 'alpha'
+    $null=& $app.Input $s @{Type='key';KeyCode=66;Unicode=0} 0 0
+    if ($s.Anchor -ne 0 -or $s.Pos -ne 5 -or $s.Doc.GetText($s.Anchor,5) -cne 'alpha') { throw 'Find across original and added pieces' }
+    & $s.Action $s Find 'alpha'
+    if ($s.Anchor -ne 6 -or $s.Pos -ne 11) { throw 'Case-insensitive next match' }
+    & $s.Action $s Find 'alpha'
+    if ($s.Anchor -ne 0 -or $s.Pos -ne 5) { throw 'Wrap search' }
+    & $s.Action $s Find 'absent'
+    if ($s.Anchor -ne 0 -or $s.Pos -ne 5 -or $s.Message -ne 'No match') { throw 'Missing match changed selection' }
+    "PASS Notepad original PowerPadDocument.FindLiteral, piece-spanning match, case, next, wrap and missing match"
 }
 finally { $env:PWSH_USER_SCRIPTS=$old;$dir.Delete($true) }

@@ -11,11 +11,11 @@ $s=@{
     Palette=@{Variable=0xff9cdcfe;String=0xffce9178;Comment=0xff78b66a;Keyword=0xffc586c0;Number=0xffb5cea8;Operator=0xffd4d4d4;Type=0xff4ec9b0;Command=0xffdcdcaa}
     Menus=@('File','Edit','View'); Items=@{
         File=@('New','Open…','Save','Save as…')
-        Edit=@('Undo','Redo','Cut','Copy','Paste','Select all')
+        Edit=@('Undo','Redo','Cut','Copy','Paste','Select all','Find…')
         View=@('Zoom in','Zoom out','Reset zoom','Line numbers','Status bar','PowerShell colors')
     }
     Menu='';Name='';Zoom=100;Numbers=$true;Status=$true;Syntax=$true;First=0;Left=0;Pos=0;Anchor=0
-    Reveal=$true;Message='';Animating=$false;Cache=@{};Page=0;Draft=''
+    Reveal=$true;Message='';Animating=$false;Cache=@{};Page=0;Draft='';FindQuery=''
 }
 $s.Load={
     param($s,$name)
@@ -33,6 +33,7 @@ $s.Load={
     $s.Cache=@{}
     $s.Reveal=$true
     $s.Draft=''
+    $s.FindQuery=''
 }
 $s.Action={
     param($s,$cmd,$value)
@@ -67,6 +68,22 @@ $s.Action={
             $s.Original=$text;$s.Name=$name;$d.MarkSaved();$s.Message='Saved';return
         }
         'Select all' { $s.Anchor=0;$s.Pos=$d.Length;$s.Reveal=$true;return }
+        'Find…' { $s.Menu='Find';$s.Entry=$s.FindQuery;Show-SoftKeyboard;return }
+        'Find' {
+            # The original PowerPadDocument operation searches across piece boundaries.
+            # Notepad keeps the query entry and selection presentation in its own view.
+            $from=if ($value -ceq $s.FindQuery) { [Math]::Max($s.Anchor,$s.Pos) } else { $lo }
+            $s.FindQuery=[string]$value
+            if (!$s.FindQuery) { return }
+            $matches=$d.FindLiteral($s.FindQuery,[StringComparison]::OrdinalIgnoreCase)
+            if (!$matches.Count) { $s.Message='No match';return }
+            $match=$matches[0]
+            foreach ($candidate in $matches) {
+                if ($candidate.Start -ge $from) { $match=$candidate;break }
+            }
+            $s.Anchor=$match.Start;$s.Pos=$match.End;$s.Reveal=$true
+            return
+        }
         'Copy' { if ($len) { Set-AndroidClipboard -Text ($d.GetText($lo,$len)) };return }
         'Cut' { if (!$len) {return};Set-AndroidClipboard -Text ($d.GetText($lo,$len));$value='' }
         'Paste' { $value=Get-AndroidClipboard;if (!$value) {return} }
@@ -185,16 +202,18 @@ $s.Draw={
     $s.Mx=[Math]::Max(0,[array]::IndexOf($s.Menus,$s.Menu))*1.47*$u
     $items=$s.Items[$s.Menu]
     if ($s.Menu -eq 'Name') { $items=@("Name: $($s.Entry)│",'Save','Cancel') }
+    if ($s.Menu -eq 'Find') { $items=@("Find: $($s.Entry)│",'Find','Cancel') }
     if ($s.Menu -eq 'Open') {
         $items=@($s.Files | Select-Object -Skip $s.Page -First 5)
         if ($s.Files.Count -gt 5) { $items+='More…' }
     }
     $s.Options=$items
-    Add-CanvasRoundRect $canvas $s.Mx $u ($s.Mx+5.6*$u) ((1.08+$items.Count)*$u) (0.12*$u) 0xff383838
+    $s.MenuRow=[Math]::Min($u,($h-$u)/($items.Count+0.08))
+    Add-CanvasRoundRect $canvas $s.Mx $u ($s.Mx+5.6*$u) ($u+(0.08+$items.Count)*$s.MenuRow) (0.12*$u) 0xff383838
     for ($i=0;$i -lt $items.Count;$i++) {
         $label=$items[$i]
         if ($label.Length -gt 26) { $label=$label.Substring(0,25)+'…' }
-        Add-CanvasText $canvas $label ($s.Mx+0.24*$u) ((1.64+$i)*$u) (0.31*$u) $white
+        Add-CanvasText $canvas $label ($s.Mx+0.24*$u) ($u+(0.64+$i)*$s.MenuRow) (0.31*$s.MenuRow) $white
     }
 }
 $s.Input={
@@ -204,15 +223,18 @@ $s.Input={
         $u=$s.Unit
         if ($e.Type -eq 'key') {
             $code=[int]$e.KeyCode
-            if ($s.Menu -eq 'Name') {
+            if ($s.Menu -in 'Name','Find') {
                 if ($code -eq 67 -and $s.Entry) { $s.Entry=$s.Entry.Substring(0,$s.Entry.Length-1) }
-                elseif ($code -in 66,160 -and $s.Entry) { & $s.Action $s Save $s.Entry }
+                elseif ($code -in 66,160 -and $s.Entry) {
+                    $action=if ($s.Menu -eq 'Find') {'Find'} else {'Save'}
+                    & $s.Action $s $action $s.Entry
+                }
                 elseif ($code -eq 111) { $s.Menu='' }
                 elseif ($e.Unicode -ge 32) { $s.Entry+=[char]::ConvertFromUtf32($e.Unicode) }
                 return $true
             }
             if ($e.MetaState -band 4096) {
-                $op=@{29='Select all';31='Copy';52='Cut';50='Paste';54='Undo';53='Redo';47='Save';43='Open…';42='New'}[$code]
+                $op=@{29='Select all';31='Copy';52='Cut';50='Paste';54='Undo';53='Redo';47='Save';43='Open…';42='New';34='Find…'}[$code]
                 if ($op) { & $s.Action $s $op;return $true }
             }
             $s.Menu=''
@@ -259,15 +281,18 @@ $s.Input={
                 return $true
             }
             if ($s.Menu) {
-                $i=[int][Math]::Floor($y/$u)-1
+                $i=[int][Math]::Floor(($y-$u)/$s.MenuRow)
                 if ($x -lt $s.Mx -or $x -ge $s.Mx+5.6*$u -or $i -lt 0 -or $i -ge $s.Options.Count) { $s.Menu='';return $true }
                 $item=$s.Options[$i]
                 if ($s.Menu -eq 'Open') {
                     if ($item -eq 'More…') { $s.Page+=5;if ($s.Page -ge $s.Files.Count) {$s.Page=0} }
                     else { & $s.Action $s Open $item }
                 }
-                elseif ($s.Menu -eq 'Name') {
-                    if ($i -eq 1 -and $s.Entry) { & $s.Action $s Save $s.Entry }
+                elseif ($s.Menu -in 'Name','Find') {
+                    if ($i -eq 1 -and $s.Entry) {
+                        $action=if ($s.Menu -eq 'Find') {'Find'} else {'Save'}
+                        & $s.Action $s $action $s.Entry
+                    }
                     elseif ($i -eq 2) { $s.Menu='' }
                     else { Show-SoftKeyboard }
                 }
