@@ -337,6 +337,7 @@ $script:JniSlot = @{
 $script:Jni = @{}
 $script:JniEnv = [IntPtr]::Zero
 $script:PscJni = $null
+$script:PscJniArguments = $false
 
 function Get-JniFunction {
     param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][type] $Return, [type[]] $Parameters = @())
@@ -405,7 +406,15 @@ function Invoke-JavaCall {
     $v = $Interop::AllocHGlobal([Math]::Max(8, 8 * $Arguments.Count))
     try {
         for ($i = 0; $i -lt $Arguments.Count; $i++) {
-            $o = 8 * $i; $a = $Arguments[$i]; $Interop::WriteInt64($v, $o, 0)
+            $a = $Arguments[$i]
+            if ($script:PscJniArguments) {
+                if ($a -is [int] -or $a -is [long] -or $a -is [float] -or $a -is [double] -or $a -is [bool] -or $a -is [IntPtr]) {
+                    $script:PscJni::WriteArgument($v, $Arguments.Count, $i, $a)
+                    continue
+                }
+                throw "No jvalue mapping for $($a.GetType().FullName)."
+            }
+            $o = 8 * $i; $Interop::WriteInt64($v, $o, 0)
             if ($a -is [int]) { $Interop::WriteInt32($v, $o, $a) }
             elseif ($a -is [long]) { $Interop::WriteInt64($v, $o, $a) }
             elseif ($a -is [float]) { $Interop::WriteInt32($v, $o, [BitConverter]::SingleToInt32Bits($a)) }
@@ -424,6 +433,10 @@ function Invoke-JavaCall {
 # --- 4. Canvas -------------------------------------------------------------------
 $script:K = $null
 $script:Paint = [IntPtr]::Zero
+$script:PaintColor = $null
+$script:PaintSize = $null
+$script:TextWidths = [Collections.Generic.Dictionary[ValueTuple[long,int,string],float]]::new()
+$script:TextCells = [Collections.Generic.Dictionary[float,ValueTuple[float,float]]]::new()
 
 function ConvertTo-ArgbColor {
     param([byte] $R, [byte] $G, [byte] $B, [byte] $A = 255)
@@ -436,6 +449,7 @@ function Initialize-AndroidCanvas {
     if ($script:Activity -ne [IntPtr]::Zero) { throw 'AndroidCanvas is already initialized; choose one renderer per activity.' }
     if ($PscInterop) {
         $script:PscJni = [Reflection.Assembly]::Load('PSC.AndroidInterop').GetType('PscJniFunctionTable',$true)
+        $script:PscJniArguments = $null -ne $script:PscJni.GetMethod('WriteArgument',[type[]]@([IntPtr],[int],[int],[long]))
     }
     $script:HardwareCanvas = [bool]$Hardware
     $script:TraceFrameTiming = [bool]$TraceFrameTiming
@@ -541,16 +555,33 @@ function Get-CanvasSize {
     }
 }
 
+function Set-CanvasPaintColor([int] $Color) {
+    if ($null -ne $script:PaintColor -and $script:PaintColor -eq $Color) { return }
+    Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetColor @($Color)
+    $script:PaintColor = $Color
+}
+
+function Set-CanvasPaintSize([float] $Size) {
+    if ($null -ne $script:PaintSize -and $script:PaintSize -eq $Size) { return }
+    Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetTextSize @($Size)
+    $script:PaintSize = $Size
+}
+
 function Get-TextCell {
     <# The monospace cell size at a text size: width of 'M' and the font's line spacing, in pixels. #>
     param([Parameter(Mandatory)][float] $Size)
-    Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetTextSize @([float]$Size)
+    [ValueTuple[float,float]] $cell = [ValueTuple[float,float]]::new([float]0,[float]0)
+    if ($script:TextCells.TryGetValue($Size,[ref]$cell)) {
+        return [pscustomobject]@{ Width = $cell.Item1; Height = $cell.Item2 }
+    }
+    Set-CanvasPaintSize $Size
     $m = New-JavaString 'M'
     try {
-        [pscustomobject]@{
-            Width = Invoke-JavaCall $script:Jni.CallFloatMethodA $script:Paint $script:K.MeasureText @([IntPtr]$m)
-            Height = Invoke-JavaCall $script:Jni.CallFloatMethodA $script:Paint $script:K.GetFontSpacing
-        }
+        $width = [float](Invoke-JavaCall $script:Jni.CallFloatMethodA $script:Paint $script:K.MeasureText @([IntPtr]$m))
+        $height = [float](Invoke-JavaCall $script:Jni.CallFloatMethodA $script:Paint $script:K.GetFontSpacing)
+        if ($script:TextCells.Count -ge 64) { $script:TextCells.Clear() }
+        $script:TextCells[$Size] = [ValueTuple[float,float]]::new($width,$height)
+        [pscustomobject]@{ Width = $width; Height = $height }
     }
     finally { Remove-JavaLocalRef $m }
 }
@@ -625,7 +656,7 @@ function Add-CanvasPixels([IntPtr] $Canvas,$Buffer,[int[]] $Pixels,[Alias('Width
 
 function Add-CanvasRect {
     param([Parameter(Mandatory)][IntPtr] $Canvas, [float] $Left, [float] $Top, [float] $Right, [float] $Bottom, [Parameter(Mandatory)][int] $Color)
-    Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetColor @($Color)
+    Set-CanvasPaintColor $Color
     Invoke-JavaCall $script:Jni.CallVoidMethodA $Canvas $script:K.DrawRect @($Left, $Top, $Right, $Bottom, [IntPtr]$script:Paint)
 }
 
@@ -633,8 +664,8 @@ function Add-CanvasText {
     <# Draws $Text at a baseline point; -Typeface (from Get-AndroidTypeface) selects a font for this call, the monospace font otherwise. #>
     param([Parameter(Mandatory)][IntPtr] $Canvas, [Parameter(Mandatory)][string] $Text, [float] $X, [float] $Y,
           [float] $Size = 32, [Parameter(Mandatory)][int] $Color, [IntPtr] $Typeface = [IntPtr]::Zero)
-    Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetColor @($Color)
-    Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetTextSize @($Size)
+    Set-CanvasPaintColor $Color
+    Set-CanvasPaintSize $Size
     if ($Typeface -ne [IntPtr]::Zero) { Remove-JavaLocalRef (Invoke-JavaCall $script:Jni.CallObjectMethodA $script:Paint $script:K.SetTypeface @([IntPtr]$Typeface)) }
     $s = New-JavaString $Text
     try { Invoke-JavaCall $script:Jni.CallVoidMethodA $Canvas $script:K.DrawText @([IntPtr]$s, $X, $Y, [IntPtr]$script:Paint) }
@@ -646,27 +677,33 @@ function Add-CanvasText {
 
 function Add-CanvasRoundRect {
     param([Parameter(Mandatory)][IntPtr] $Canvas, [float] $Left, [float] $Top, [float] $Right, [float] $Bottom, [float] $Radius, [Parameter(Mandatory)][int] $Color)
-    Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetColor @($Color)
+    Set-CanvasPaintColor $Color
     Invoke-JavaCall $script:Jni.CallVoidMethodA $Canvas $script:K.DrawRoundRect @($Left, $Top, $Right, $Bottom, $Radius, $Radius, [IntPtr]$script:Paint)
 }
 
 function Add-CanvasCircle {
     param([Parameter(Mandatory)][IntPtr] $Canvas, [float] $X, [float] $Y, [float] $Radius, [Parameter(Mandatory)][int] $Color)
-    Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetColor @($Color)
+    Set-CanvasPaintColor $Color
     Invoke-JavaCall $script:Jni.CallVoidMethodA $Canvas $script:K.DrawCircle @($X, $Y, $Radius, [IntPtr]$script:Paint)
 }
 
 function Measure-CanvasText {
     <# The advance width of $Text in pixels at $Size, in -Typeface or the monospace font. #>
     param([Parameter(Mandatory)][AllowEmptyString()][string] $Text, [float] $Size = 32, [IntPtr] $Typeface = [IntPtr]::Zero)
-    Invoke-JavaCall $script:Jni.CallVoidMethodA $script:Paint $script:K.SetTextSize @($Size)
+    $key = [ValueTuple[long,int,string]]::new($Typeface.ToInt64(),[BitConverter]::SingleToInt32Bits($Size),$Text)
+    [float] $width = 0
+    if ($script:TextWidths.TryGetValue($key,[ref]$width)) { return $width }
+    Set-CanvasPaintSize $Size
     if ($Typeface -ne [IntPtr]::Zero) { Remove-JavaLocalRef (Invoke-JavaCall $script:Jni.CallObjectMethodA $script:Paint $script:K.SetTypeface @([IntPtr]$Typeface)) }
     $s = New-JavaString $Text
-    try { [float](Invoke-JavaCall $script:Jni.CallFloatMethodA $script:Paint $script:K.MeasureText @([IntPtr]$s)) }
+    try { $width = [float](Invoke-JavaCall $script:Jni.CallFloatMethodA $script:Paint $script:K.MeasureText @([IntPtr]$s)) }
     finally {
         Remove-JavaLocalRef $s
         if ($Typeface -ne [IntPtr]::Zero) { Remove-JavaLocalRef (Invoke-JavaCall $script:Jni.CallObjectMethodA $script:Paint $script:K.SetTypeface @([IntPtr]$script:Monospace)) }
     }
+    if ($script:TextWidths.Count -ge 512) { $script:TextWidths.Clear() }
+    $script:TextWidths[$key] = $width
+    return $width
 }
 
 function Get-AndroidSystemTypeface {
@@ -681,7 +718,10 @@ function Get-AndroidSystemTypeface {
 function Remove-AndroidTypeface {
     # Only for global references returned by the two typeface constructors.
     param([Parameter(Mandatory)][IntPtr] $Typeface)
-    if ($Typeface -ne [IntPtr]::Zero) { $script:Jni.DeleteGlobalRef.Invoke($script:JniEnv, $Typeface) }
+    if ($Typeface -ne [IntPtr]::Zero) {
+        $script:TextWidths.Clear()
+        $script:Jni.DeleteGlobalRef.Invoke($script:JniEnv, $Typeface)
+    }
 }
 
 function Get-AndroidTypeface {

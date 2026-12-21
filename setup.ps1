@@ -8618,6 +8618,7 @@ function New-BinaryAxmlManifest {
         'authorities',                 # ResID: 0x01010018
         'initOrder',                   # ResID: 0x0101001A
         'launchMode',                  # ResID: 0x0101001D
+        'configChanges',               # ResID: 0x0101001F
         'value',                       # ResID: 0x01010024
         'resource',                    # ResID: 0x01010025
         'minSdkVersion',               # ResID: 0x0101020C
@@ -8634,7 +8635,7 @@ function New-BinaryAxmlManifest {
 
     $resIds = @(
         0x01010000, 0x01010001, 0x01010002, 0x01010003, 0x01010010, 0x01010018,
-        0x0101001A, 0x0101001D, 0x01010024, 0x01010025, 0x0101020C,
+        0x0101001A, 0x0101001D, 0x0101001F, 0x01010024, 0x01010025, 0x0101020C,
         0x0101021B, 0x0101021C, 0x01010270, 0x01010280, 0x0101028E,
         0x010103F2, 0x010104EA, 0x01010572, 0x01010573
     )
@@ -8910,6 +8911,10 @@ function New-BinaryAxmlManifest {
         (Attr-String 'name' $activityFullName),
         (Attr-Bool 'exported' $true),
         (Attr-IntDec 'launchMode' 1),
+        # NativeActivity already handles native-window resize/recreation. Keep the
+        # owning PowerShell runspaces alive across size-based configuration changes.
+        # keyboardHidden | orientation | screenLayout | screenSize | smallestScreenSize
+        (Attr-IntDec 'configChanges' 0x0da0),
         (Attr-Ref 'banner' 0x7f010002)
     )
     Write-StartElem 'activity' $activityAttrs 13

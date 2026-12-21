@@ -190,29 +190,33 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
     $clipEnd = $Top+$Height
     $v=$global:SettingsViewport
     if (!$v) { $v=@{Offset=0.0};$global:SettingsViewport=$v }
+    $options=@()
+    $expandedPage=-1
+    if ($v.Expanded) {
+        $options=@(switch ($v.Expanded) {
+            30 { $global:Profiles.Shells.Keys }
+            31 { 'Defaults';$global:Profiles.Shells.Keys }
+            32 { 'Inherit';$global:Profiles.Schemes.Keys }
+            33 { 'Inherit';$global:Profiles.Syntax.Keys }
+        })
+        foreach ($card in $cards) { if ($card.Command -eq $v.Expanded) { $expandedPage=$card.Page; break } }
+    }
+    $cardCounts=[int[]]::new($p.Pages.Length)
+    foreach ($card in $cards) { $cardCounts[$card.Page]++ }
     $v.Top=$clipTop; $v.End=$clipEnd; $v.Unit=$u
     $v.Anchors=@()
     $extent=0.0
     for ($group=0;$group -lt $p.Pages.Length;$group++) {
         $v.Anchors+=$extent
-        $extent+=$u*(1.20+1.42*@($cards | Where-Object Page -eq $group).Count)
+        $extent+=$u*(1.20+1.42*$cardCounts[$group])
         if (!$group) { $extent+=1.65*$u }
-        if ($group -eq 3) { $extent+=(3.7+$options.Count)*$u }
+        if ($group -eq 3) { $extent+=3.7*$u }
+        if ($group -eq $expandedPage) { $extent+=$options.Count*$u }
     }
     $v.Limit=[Math]::Max(0.0,$extent+0.6*$u-($clipEnd-$clipTop))
     $v.Offset=[Math]::Clamp([double]$v.Offset,0.0,$v.Limit)
     $v.Commands=[Collections.Generic.List[int]]::new()
     $v.Choices=@{}
-    $options=@()
-    if ($v.Expanded) {
-        $options=switch ($v.Expanded) {
-            30 { $global:Profiles.Shells.Keys }
-            31 { 'Defaults';$global:Profiles.Shells.Keys }
-            32 { 'Inherit';$global:Profiles.Schemes.Keys }
-            33 { 'Inherit';$global:Profiles.Syntax.Keys }
-        }
-        $options=@($options)
-    }
     $v.Rect=@{}
     $body=$false
     $widthUsed = [Math]::Min([double]$Width,17.5*$u)
@@ -259,34 +263,43 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
     $null=Set-CanvasClip $Canvas $x $clipTop $right $clipEnd
     $y=$clipTop-$v.Offset
     for ($group=0;$group -lt $p.Pages.Length;$group++) {
-    Add-CanvasText $Canvas $p.Pages[$group] $x ($y+0.77*$u) (0.5*$u) $fg -Typeface $font
+    if ($y -lt $clipEnd -and $y+1.2*$u -gt $clipTop) {
+        Add-CanvasText $Canvas $p.Pages[$group] $x ($y+0.77*$u) (0.5*$u) $fg -Typeface $font
+    }
     $y+=1.2*$u
     if ($group -eq 0) {
-        Add-CanvasRoundRect $Canvas $x $y $right ($y+1.46*$u) (0.14*$u) 0xff0c0c0c
-        $sz=[float]($u*0.32*$p.Zoom/100)
-        $color=if ($p.Highlight) { 0xfff9f1a5 } else { $fg }
-        $base=$y+0.83*$u
-        Add-CanvasText $Canvas 'PS> ' ($x+0.28*$u) $base $sz $fg
-        Add-CanvasText $Canvas 'Get-Date' ($x+0.28*$u+2.4*$sz) $base $sz $color
-        $cx=$x+0.32*$u+7.2*$sz
-        Add-CanvasRect $Canvas $cx ($base-0.82*$sz) ($cx+0.045*$u) ($base+0.14*$sz) $accent
+        if ($y -lt $clipEnd -and $y+1.65*$u -gt $clipTop) {
+            Add-CanvasRoundRect $Canvas $x $y $right ($y+1.46*$u) (0.14*$u) 0xff0c0c0c
+            $sz=[float]($u*0.32*$p.Zoom/100)
+            $color=if ($p.Highlight) { 0xfff9f1a5 } else { $fg }
+            $base=$y+0.83*$u
+            Add-CanvasText $Canvas 'PS> ' ($x+0.28*$u) $base $sz $fg
+            Add-CanvasText $Canvas 'Get-Date' ($x+0.28*$u+2.4*$sz) $base $sz $color
+            $cx=$x+0.32*$u+7.2*$sz
+            Add-CanvasRect $Canvas $cx ($base-0.82*$sz) ($cx+0.045*$u) ($base+0.14*$sz) $accent
+        }
         $y+=1.65*$u
     }
     foreach ($card in $cards) {
         if ($card.Page -ne $group) { continue }
         $bottom=$y+1.32*$u
-        Add-CanvasRoundRect $Canvas $x $y $right $bottom (0.13*$u) $p.CardColor
-        Add-CanvasText $Canvas $card.Title ($x+0.28*$u) ($y+0.56*$u) (0.344*$u) $fg -Typeface $font
-        Add-CanvasText $Canvas $card.Subtitle ($x+0.28*$u) ($y+0.99*$u) (0.258*$u) $hint -Typeface $font
+        $visible=$y -lt $clipEnd -and $bottom -gt $clipTop
+        if ($visible) {
+            Add-CanvasRoundRect $Canvas $x $y $right $bottom (0.13*$u) $p.CardColor
+            Add-CanvasText $Canvas $card.Title ($x+0.28*$u) ($y+0.56*$u) (0.344*$u) $fg -Typeface $font
+            Add-CanvasText $Canvas $card.Subtitle ($x+0.28*$u) ($y+0.99*$u) (0.258*$u) $hint -Typeface $font
+        }
         switch ($card.Kind) {
             'Zoom' {
                 $labels=@('−',"$($p.Zoom)%",'+')
                 for ($i=0;$i -lt 3;$i++) {
                     $a=$right-(3-$i)*1.04*$u-0.11*$u
-                    Add-CanvasRoundRect $Canvas $a ($y+0.23*$u) ($a+0.98*$u) ($bottom-0.23*$u) (0.09*$u) 0xff424242
-                    $size=if ($i -eq 1) {0.28*$u} else {0.41*$u}
-                    $offset=if ($i -eq 1) {0.16*$u} else {0.35*$u}
-                    Add-CanvasText $Canvas $labels[$i] ($a+$offset) ($y+0.77*$u) $size $fg -Typeface $font
+                    if ($visible) {
+                        Add-CanvasRoundRect $Canvas $a ($y+0.23*$u) ($a+0.98*$u) ($bottom-0.23*$u) (0.09*$u) 0xff424242
+                        $size=if ($i -eq 1) {0.28*$u} else {0.41*$u}
+                        $offset=if ($i -eq 1) {0.16*$u} else {0.35*$u}
+                        Add-CanvasText $Canvas $labels[$i] ($a+$offset) ($y+0.77*$u) $size $fg -Typeface $font
+                    }
                     & $addHit $a $y ($a+1.04*$u) $bottom (5+$i)
                 }
             }
@@ -294,8 +307,10 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
                 for ($i=0;$i -lt $p.Accents.Length;$i++) {
                     $a=$right-($p.Accents.Length-$i)*0.87*$u-0.08*$u
                     $cx=$a+0.435*$u
-                    Add-CanvasCircle $Canvas $cx ($y+0.66*$u) (0.29*$u) $p.Accents[$i]
-                    if ($i -eq $p.ColorIndex) { Add-CanvasCircle $Canvas $cx ($y+0.66*$u) (0.12*$u) $p.PageColor }
+                    if ($visible) {
+                        Add-CanvasCircle $Canvas $cx ($y+0.66*$u) (0.29*$u) $p.Accents[$i]
+                        if ($i -eq $p.ColorIndex) { Add-CanvasCircle $Canvas $cx ($y+0.66*$u) (0.12*$u) $p.PageColor }
+                    }
                     & $addHit $a $y ($a+0.87*$u) $bottom (20+$i)
                 }
             }
@@ -303,20 +318,24 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
                 $id=$card.Command
                 $key=@('Default','Edit','Schemes','Syntax')[$id-30]
                 $state=$global:Profiles
-                $label=if ($id -lt 32) { $state[$key] } else { Get-ProfileChoice $state $state.Edit $key }
-                $label=$label -replace '^pty/',''
-                $a=$right-3.91*$u
-                Add-CanvasRoundRect $Canvas $a ($y+0.22*$u) ($right-0.15*$u) ($bottom-0.22*$u) (0.11*$u) 0xff424242
-                $fs=[Math]::Min(0.29,5.3/[Math]::Max(1,$label.Length))*$u
-                Add-CanvasText $Canvas $label ($a+0.14*$u) ($y+0.76*$u) $fs $fg -Typeface $font
-                Add-CanvasText $Canvas '⌄' ($right-0.6*$u) ($y+0.73*$u) (0.31*$u) $hint -Typeface $font
+                if ($visible) {
+                    $label=if ($id -lt 32) { $state[$key] } else { Get-ProfileChoice $state $state.Edit $key }
+                    $label=$label -replace '^pty/',''
+                    $a=$right-3.91*$u
+                    Add-CanvasRoundRect $Canvas $a ($y+0.22*$u) ($right-0.15*$u) ($bottom-0.22*$u) (0.11*$u) 0xff424242
+                    $fs=[Math]::Min(0.29,5.3/[Math]::Max(1,$label.Length))*$u
+                    Add-CanvasText $Canvas $label ($a+0.14*$u) ($y+0.76*$u) $fs $fg -Typeface $font
+                    Add-CanvasText $Canvas '⌄' ($right-0.6*$u) ($y+0.73*$u) (0.31*$u) $hint -Typeface $font
+                }
                 & $addHit $x $y $right $bottom $id
             }
             'Toggle' {
                 $id=$card.Command
-                $cx=if ($p.Enabled($id)) { $right-0.53*$u } else { $right-1.01*$u }
-                Add-CanvasRoundRect $Canvas ($right-1.26*$u) ($y+0.41*$u) ($right-0.28*$u) ($y+0.91*$u) (0.25*$u) ($p.Track($id))
-                Add-CanvasCircle $Canvas $cx ($y+0.66*$u) (0.168*$u) ($p.Thumb($id))
+                if ($visible) {
+                    $cx=if ($p.Enabled($id)) { $right-0.53*$u } else { $right-1.01*$u }
+                    Add-CanvasRoundRect $Canvas ($right-1.26*$u) ($y+0.41*$u) ($right-0.28*$u) ($y+0.91*$u) (0.25*$u) ($p.Track($id))
+                    Add-CanvasCircle $Canvas $cx ($y+0.66*$u) (0.168*$u) ($p.Thumb($id))
+                }
                 & $addHit $x $y $right $bottom $id
             }
         }
@@ -327,26 +346,31 @@ function global:Show-WorkspaceSettings($Canvas, [float] $Left, [float] $Top, [fl
                 $v.Choices[$op]=@{Key=$key;Value=$options[$k]}
                 $display=$options[$k] -replace '^pty/',''
                 if ($display -eq 'Inherit' -and $state.Edit -eq 'Defaults') { $display='Reset to built-in' }
-                Add-CanvasRect $Canvas $x $y $right ($y+0.97*$u) 0xff393939
-                Add-CanvasText $Canvas $display ($x+0.36*$u) ($y+0.62*$u) (0.31*$u) $fg -Typeface $font
+                if ($y -lt $clipEnd -and $y+$u -gt $clipTop) {
+                    Add-CanvasRect $Canvas $x $y $right ($y+0.97*$u) 0xff393939
+                    Add-CanvasText $Canvas $display ($x+0.36*$u) ($y+0.62*$u) (0.31*$u) $fg -Typeface $font
+                }
                 & $addHit $x $y $right ($y+$u) $op
                 $y+=$u
             }
         }
     }
     if ($group -eq 3) {
-        $scheme=$state.Schemes[(Get-ProfileChoice $state $state.Edit Schemes)]
-        $syntax=$state.Syntax[(Get-ProfileChoice $state $state.Edit Syntax)]
-        Add-CanvasRoundRect $Canvas $x $y $right ($y+3.5*$u) (0.12*$u) (0xff000000 -bor $scheme[1])
-        Add-CanvasText $Canvas 'PS>' ($x+0.3*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $scheme[0])
-        Add-CanvasText $Canvas 'return' ($x+1.18*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $syntax[5])
-        Add-CanvasText $Canvas '42' ($x+2.7*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $syntax[3])
-        Add-CanvasText $Canvas '# PowerShell' ($x+3.4*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $syntax[0])
-        $sw=($right-$x-0.6*$u)/8
-        for ($k=0;$k -lt 16;$k++) {
-            $a=$x+0.3*$u+($k%8)*$sw
-            $b=$y+(1.1+0.71*[int]($k -ge 8))*$u
-            Add-CanvasRect $Canvas $a $b ($a+$sw-2) ($b+0.66*$u) (0xff000000 -bor $scheme[$k+4])
+        if ($y -lt $clipEnd -and $y+3.7*$u -gt $clipTop) {
+            $state=$global:Profiles
+            $scheme=$state.Schemes[(Get-ProfileChoice $state $state.Edit Schemes)]
+            $syntax=$state.Syntax[(Get-ProfileChoice $state $state.Edit Syntax)]
+            Add-CanvasRoundRect $Canvas $x $y $right ($y+3.5*$u) (0.12*$u) (0xff000000 -bor $scheme[1])
+            Add-CanvasText $Canvas 'PS>' ($x+0.3*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $scheme[0])
+            Add-CanvasText $Canvas 'return' ($x+1.18*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $syntax[5])
+            Add-CanvasText $Canvas '42' ($x+2.7*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $syntax[3])
+            Add-CanvasText $Canvas '# PowerShell' ($x+3.4*$u) ($y+0.7*$u) (0.35*$u) (0xff000000 -bor $syntax[0])
+            $sw=($right-$x-0.6*$u)/8
+            for ($k=0;$k -lt 16;$k++) {
+                $a=$x+0.3*$u+($k%8)*$sw
+                $b=$y+(1.1+0.71*[int]($k -ge 8))*$u
+                Add-CanvasRect $Canvas $a $b ($a+$sw-2) ($b+0.66*$u) (0xff000000 -bor $scheme[$k+4])
+            }
         }
         $y+=3.7*$u
     }
@@ -568,6 +592,11 @@ Register-WindowDrawHandler {
     param($Canvas)
     $drawStart = [Diagnostics.Stopwatch]::GetTimestamp()
     $size = Get-CanvasSize $Canvas
+    if ($global:ConsoleSurfaceWidth -ne $size.Width -or $global:ConsoleSurfaceHeight -ne $size.Height) {
+        $global:ConsoleGestureInsets = Get-SystemBarInsets -Gestures
+        $global:ConsoleSurfaceWidth = $size.Width
+        $global:ConsoleSurfaceHeight = $size.Height
+    }
     $inset = Get-SystemBarInsets -Keyboard
     $global:KeyboardInset = $inset.Bottom
     if ($global:ConsoleTabs.Active.Pty) {
@@ -585,7 +614,7 @@ Register-WindowDrawHandler {
     if ($global:CursorOwner -ne $tabs.Active) {
         $global:CursorOwner=$tabs.Active
         $global:CursorOff=$false
-        $global:CursorTicks=0
+        $global:CursorTimerArmed=$false
         Stop-LooperTimer -Name Cursor
     }
     $id=$tabs.Active.ProfileId
@@ -740,16 +769,18 @@ Register-WindowDrawHandler {
             Add-CanvasText $Canvas $op.Text -X $x -Y ([float]($y + 0.8 * $ch)) -Size $textSize -Color (ConvertTo-CanvasColor $op.Fg)
         }
     }
-    # A bounded blink sequence settles visible, without a permanent redraw loop.
-    $canBlink=$cursor.Visible -and !$global:AppMenu -and (!$m.Terminal -or ($m.Terminal.Blink -and $tabs.Active.Busy()))
+    # Keep the active visible cursor blinking, honoring the terminal's blink mode.
+    $canBlink=$cursor.Visible -and !$global:AppMenu -and (!$m.Terminal -or $m.Terminal.Blink)
     if (!$canBlink -or $global:CursorCol -ne $cursor.Col -or $global:CursorRow -ne $cursor.Row) {
         $global:CursorOff=$false
-        $global:CursorTicks=0
+        if ($global:CursorTimerArmed) { Stop-LooperTimer -Name Cursor; $global:CursorTimerArmed=$false }
         $global:CursorCol=$cursor.Col
         $global:CursorRow=$cursor.Row
     }
-    if ($canBlink -and $global:CursorTicks -lt 10) { Start-LooperTimer -Name Cursor -Milliseconds 530 }
-    else { Stop-LooperTimer -Name Cursor }
+    if ($canBlink -and !$global:CursorTimerArmed) {
+        Start-LooperTimer -Name Cursor -Milliseconds 530
+        $global:CursorTimerArmed=$true
+    }
     if ($cursor.Visible -and !$global:CursorOff) {
         $cx=$inset.Left+$cursor.Col*$cw
         $cy=$gridTop+$cursor.Row*$ch
@@ -802,9 +833,9 @@ function global:Get-ConsoleCell([float] $X, [float] $Y) {
 }
 # PowerPad Step-TouchCoast, on the owning looper. No timer when idle.
 Register-LooperTimer -Name Cursor -OnElapsed {
+    $global:CursorTimerArmed=$false
     if ($global:CursorOwner -eq $global:ConsoleTabs.Active -and !$global:AppMenu) {
         $global:CursorOff=!$global:CursorOff
-        $global:CursorTicks++
         Request-WindowDraw
     }
 }

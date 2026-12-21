@@ -41,6 +41,25 @@ try {
         'PASS PSC AndroidInterop resolved all 229 JNI slots and refused a missing function'
     }
     finally { $marshal::FreeHGlobal($envPtr) }
+    if ($tableType.GetMethod('WriteArgument',[type[]]@([IntPtr],[int],[int],[long]))) {
+        $values = $marshal::AllocHGlobal(48)
+        try {
+            $tableType::WriteArgument($values,6,0,[int]-1)
+            $tableType::WriteArgument($values,6,1,[long]-1)
+            $tableType::WriteArgument($values,6,2,[float]-1.5)
+            $tableType::WriteArgument($values,6,3,[double]-2.25)
+            $tableType::WriteArgument($values,6,4,$true)
+            $tableType::WriteArgument($values,6,5,[IntPtr]123)
+            $expected = [long[]]@(4294967295L,-1L,3217031168L,[BitConverter]::DoubleToInt64Bits(-2.25),1L,123L)
+            for ($i=0; $i -lt $expected.Length; $i++) {
+                if ($marshal::ReadInt64($values,8*$i) -ne $expected[$i]) { throw "Incorrect jvalue at $i" }
+            }
+            try { $tableType::WriteArgument($values,6,6,1); throw 'Out-of-bounds jvalue admitted' }
+            catch { if ($_.Exception.GetBaseException() -isnot [ArgumentOutOfRangeException]) { throw } }
+            'PASS PSC AndroidInterop packed typed jvalues and rejected out-of-bounds access'
+        }
+        finally { $marshal::FreeHGlobal($values) }
+    }
     $modules = $stage.CreateSubdirectory('modules')
     $tools = $stage.CreateSubdirectory('tools')
     $SettingsFirst = $true
