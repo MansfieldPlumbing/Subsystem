@@ -85,6 +85,13 @@ function Update-BackgroundSurface($State) {
     return $State.Animating
 }
 
+# One text per app, in the directory Android never copies to a backup, since it
+# is whatever the user typed. HOME is files/home.
+function Get-SurfaceTextPath($App) {
+    if (!$env:HOME) { throw 'There is no private directory' }
+    [IO.Path]::GetFullPath("$env:HOME/../../no_backup/$($App.Labels.Invoke()[0] -creplace '[^A-Za-z0-9]','').txt")
+}
+
 # Does what a packaged app asks of its tab. An app asks by itself, so only small
 # reversible things are here: nothing is sent, and reading the clipboard or a
 # document follows the user's own tap on the app.
@@ -107,6 +114,17 @@ function Invoke-SurfaceRequest($State) {
                 'copy' { Set-AndroidClipboard -Text $text; $app.Answer.Invoke('copied','') }
                 'device' { $app.Answer.Invoke('device',"App build: $($app.Labels.Method.Module.ModuleVersionId)`n$(Get-AndroidDeviceSummary)") }
                 'conditions' { $app.Answer.Invoke('conditions',(Get-AndroidConditionSummary)) }
+                'run' { Start-SurfaceScript $text }
+                'keep' {
+                    $path=Get-SurfaceTextPath $app
+                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+                    [IO.File]::WriteAllText("$path.new",$text)
+                    [IO.File]::Move("$path.new",$path,$true)
+                }
+                'kept' {
+                    $path=Get-SurfaceTextPath $app
+                    $app.Answer.Invoke('kept',$(if ([IO.File]::Exists($path)) { [IO.File]::ReadAllText($path) } else { '' }))
+                }
                 { $_ -cin 'open','create' } {
                     $answer=$app.Answer
                     $done={
@@ -450,5 +468,5 @@ function Receive-ConsoleSubmission {
     $true
 }
 
-Export-ModuleMember -Function Open-SurfaceTab, Update-BackgroundSurface, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
+Export-ModuleMember -Function Open-SurfaceTab, Invoke-SurfaceRequest, Update-BackgroundSurface, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
     Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission

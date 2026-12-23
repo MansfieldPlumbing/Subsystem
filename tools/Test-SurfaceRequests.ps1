@@ -49,6 +49,15 @@ $global:wants.Enqueue("create`nMy words - Heart.wav"); & $app.Draw $app.State 0 
 if ($global:named -cne 'My words - Heart.wav') { throw "Named $global:named" }
 & $global:picked 'file' '42'
 Assert-Log 'file=42|draw'
+# One text is kept between starts, next to the files Android backs up, not among them.
+$home_=$env:HOME; $folder=[IO.Directory]::CreateTempSubdirectory('surface-text-')
+try {
+    $env:HOME="$folder/files/home"
+    foreach ($want in 'kept',"keep`ntwo`nlines \u{e9}",'kept',"keep`n",'kept') { $global:wants.Enqueue($want) }
+    & $app.Draw $app.State 0 512 512; Assert-Log "kept=|kept=two`nlines \u{e9}|kept="
+    if (@([IO.Directory]::GetFiles($folder,'*','AllDirectories')) -join ',' -cne "$folder/no_backup/Requesttest.txt") { throw 'The text is in the wrong place' }
+}
+finally { $env:HOME=$home_; $folder.Delete($true) }
 foreach ($i in 1..20) { $global:wants.Enqueue('hide') }
 & $app.Draw $app.State 0 512 512
 if ($global:log.Count -gt 8) { throw 'One draw served requests without end' }

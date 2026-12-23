@@ -186,8 +186,20 @@ function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string]
 function global:Show-WorkspaceTabs {
     $tabs=$global:ConsoleTabs
     $target=$null
-    foreach ($tab in $tabs.Items) { if (!$tab.App -and $tab -ne $tabs.Settings) { $target=$tab } }
+    foreach ($tab in $tabs.Items) { if (!$tab.App -and !$tab.Script -and $tab -ne $tabs.Settings) { $target=$tab } }
     if ($target) { Switch-ConsoleTab 7 -Target $target } else { Switch-ConsoleTab 0 }
+}
+# Runs one of the user's scripts in a tab of its own, behind the tab in front.
+function global:Start-SurfaceScript([string] $Name) {
+    if ($Name -cnotmatch '^[A-Za-z][A-Za-z0-9-]*$') { throw 'That is not a script name.' }
+    $file=[IO.FileInfo]::new([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,"$Name.ps1"))
+    if (!$file.Exists) { throw "$Name is not installed" }
+    $tabs=$global:ConsoleTabs
+    foreach ($tab in $tabs.Items) { if ($tab.Script -and $tab.Script.FullName -ceq $file.FullName -and $tab.Busy()) { return } }
+    $front=$tabs.Active
+    try { Add-ConsoleTab $tabs $global:ConsoleOptions $global:PROFILE -Script $file }
+    finally { $tabs.Select($front) }
+    Start-LooperTimer -Name Command -Milliseconds 40
 }
 function global:ConvertTo-CanvasColor([int] $Rgb) {
     ConvertTo-ArgbColor (($Rgb -shr 16) -band 0xff) (($Rgb -shr 8) -band 0xff) ($Rgb -band 0xff)
@@ -448,9 +460,11 @@ function global:Invoke-AppMenuInput($Event) {
     $index=-1
     if ($Event.Type -eq 'key') {
         if ($Event.KeyCode -in 3,24,25,26,164) { return $false }
-        if ($Event.Action -ne 0) { return $true }
+        # Closed on release, or the release would reach what is behind the menu.
+        if ($Event.KeyCode -eq 4 -and $Event.Action -eq 1) { $global:AppMenu=$null; Request-WindowDraw }
+        if ($Event.KeyCode -eq 4 -or $Event.Action -ne 0) { return $true }
         switch ($Event.KeyCode) {
-            { $_ -in 4,111 } { $global:AppMenu=$null }
+            111 { $global:AppMenu=$null }
             { $_ -in 21,22,61 } { $m.Section=1-$m.Section;$m.Focus=-1;$m.First=0 }
             { $_ -in 19,20 } {
                 $i=if ($_ -eq 19) { [Math]::Max(0,$m.Focus)-1 } else { $m.Focus+1 }
@@ -820,6 +834,16 @@ Register-ActivityDestroyHandler {
         foreach ($tab in $global:ConsoleTabs.Items) { $tab.Close() }
     }
     finally { Close-AudioOutput }
+}
+
+# An app with text of its own is asked for it now, because Android can end the
+# process while it is in the background.
+Register-ActivityPauseHandler {
+    foreach ($tab in $global:ConsoleTabs.Items) {
+        if (!$tab.App -or !$tab.App.Surface -or !$tab.App.Surface.Answer -or $tab.Failure) { continue }
+        $tab.App.Surface.Answer.Invoke('pause','')
+        Invoke-SurfaceRequest $tab.App.State
+    }
 }
 
 function global:Invoke-ConsoleCommand {
@@ -1388,6 +1412,7 @@ Register-InputHandler -Handle {
 } -AfterInput {
     if ($global:ConsoleDirty) { $global:ConsoleDirty = $false; Request-WindowDraw }
 }
+try { Register-BackHandler } catch { Write-AndroidLog ('Back is left to Android: '+$_.Exception.Message) 6 }
 Write-AndroidLog 'CONSOLE handler registered'
 
 # Start after registering the command and PTY timers.

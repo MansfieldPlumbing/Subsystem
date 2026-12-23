@@ -5,6 +5,7 @@ Import-Module "$PSScriptRoot/../modules/ConsoleSession.psm1"
 $ast=[Management.Automation.Language.Parser]::ParseFile((Resolve-Path "$PSScriptRoot/../scripts/console/Start-Console.ps1").ProviderPath,[ref]$null,[ref]$null)
 $global:timers=[Collections.Generic.HashSet[string]]::new(); $global:actions=@{}; $global:strip=0; $global:keyboard=0; $global:closed=0
 function Register-InputHandler($Handle) { $script:inputHandler=$Handle }
+function Register-ActivityPauseHandler($OnPause) { $script:pauseHandler=$OnPause }
 function Register-WindowDrawHandler($Draw) { $script:drawHandler=$Draw }
 function Register-LooperTimer($Name,$OnElapsed) { $global:actions[$Name]=$OnElapsed }
 function global:Start-LooperTimer($Name,$Milliseconds) { if ($Name) { [void]$global:timers.Add($Name) } }
@@ -33,8 +34,8 @@ $global:Profiles=@{Schemes=@{x=@(0,0x0c0c0c)};Syntax=@{x=0}}
 $global:G=@{}; $global:ConsoleTabs=New-ConsoleTabs; $tabs=$global:ConsoleTabs
 foreach ($statement in $ast.EndBlock.Statements) {
     $text=$statement.Extent.Text
-    if (($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-WorkspaceTabs') -or
-        $text.StartsWith('Register-InputHandler ') -or $text.StartsWith('Register-WindowDrawHandler ') -or $text.StartsWith('Register-LooperTimer -Name SurfaceSound ')) { . ([scriptblock]::Create($text)) }
+    if (($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-WorkspaceTabs','global:Start-SurfaceScript','global:Invoke-AppMenuInput') -or
+        $text.StartsWith('Register-InputHandler ') -or $text.StartsWith('Register-ActivityPauseHandler ') -or $text.StartsWith('Register-WindowDrawHandler ') -or $text.StartsWith('Register-LooperTimer -Name SurfaceSound ')) { . ([scriptblock]::Create($text)) }
 }
 function Assert-That([bool] $Condition,[string] $Message) { if (!$Condition) { throw $Message } }
 $global:wants=[Collections.Generic.Queue[string]]::new(); $global:pointers=[Collections.Generic.List[string]]::new(); $global:active=$true; $global:reads=0; $global:keys=@()
@@ -45,7 +46,8 @@ $session.Pointer=[Action[int,int,double,double,long]] { param($phase,$id,$x,$y,$
 $session.Key=[Func[int,int,int,bool]] { param($code,$action,$meta) $global:keys+=$code; return $global:keys.Count -eq 1 }
 $session.ReadAudioPcm16=[Func[int16[],int,int]] { param($pcm,$max) $global:reads++; 100 }
 $session.Request=[Func[string]] { if ($global:wants.Count) { $global:wants.Dequeue() } else { '' } }
-$session.Answer=[Action[string,string]] { param($kind,$text) if ($kind -ceq 'ready') { $global:wants.Enqueue('full') } }
+$global:answers=[Collections.Generic.List[string]]::new()
+$session.Answer=[Action[string,string]] { param($kind,$text) $global:answers.Add($kind); if ($kind -ceq 'ready') { $global:wants.Enqueue('full') } }
 Add-ConsoleTab $tabs; $shell=$tabs.Active
 $tabs.Surface=$session; Open-SurfaceTab $tabs; $app=$tabs.Active
 & $drawHandler 1; & $drawHandler 1
@@ -70,4 +72,23 @@ Assert-That ($tabs.Active -eq $tabs.Settings -and $app.App.State.Background) 'Se
 $global:active=$false; foreach ($i in 1..20) { & $global:actions.SurfaceSound }
 Assert-That ($global:closed -eq 1 -and !$app.App.State.Background) 'The sound stream stayed open after the end'
 [void](& $inputHandler @{Type='key';Action=1;KeyCode=4;MetaState=0}); Assert-That ($tabs.Active -eq $app) 'Back in Settings did not return to the app'
+
+# Android sends one Back as a press and a release. A menu takes both, and what is behind it neither.
+$global:keys=@(1); $global:wants.Clear(); Switch-ConsoleTab 4; $global:AppMenu=@{New=@();Open=@();Unit=10;Section=0;First=0;Focus=-1;Press=-2}
+$used=foreach ($action in 0,1) { & $inputHandler @{Type='key';Action=$action;KeyCode=4;MetaState=0;Unicode=0} }
+Assert-That (($used -join ',') -ceq 'True,True' -and !$global:AppMenu -and $tabs.Active -eq $tabs.Settings) 'Back closed more than the menu'
+$used=foreach ($action in 0,1) { & $inputHandler @{Type='key';Action=$action;KeyCode=4;MetaState=0;Unicode=0} }
+Assert-That (($used -join ',') -ceq 'True,True' -and $tabs.Active -eq $app) 'Back did not leave Settings'
+$global:answers.Clear(); & $pauseHandler; Assert-That (($global:answers -join ',') -ceq 'pause') 'The app was not told it left the front'
+
+# A script the app needs runs behind it, once, and the workspace still opens on the shell.
+$folder=[IO.Directory]::CreateTempSubdirectory('surface-script-'); $before=$env:PWSH_USER_SCRIPTS; $env:PWSH_USER_SCRIPTS=$folder.FullName; $global:ConsoleOptions=@{}
+try {
+    [IO.File]::WriteAllText("$folder/Wait-Here.ps1",'Start-Sleep 60')
+    $count=$tabs.Items.Count; $global:wants.Enqueue("run`nWait-Here"); $global:wants.Enqueue("run`nWait-Here"); & $drawHandler 1
+    Assert-That ($tabs.Active -eq $app -and $tabs.Items.Count -eq $count+1 -and !$global:answers.Contains('failed')) 'The script did not start once behind the app'
+    foreach ($name in 'Missing','../Wait-Here') { $global:answers.Clear(); $global:wants.Enqueue("run`n$name"); & $drawHandler 1; Assert-That ($global:answers.Contains('failed')) "$name was run" }
+    Show-WorkspaceTabs; Assert-That ($tabs.Active -eq $shell) 'The workspace opened on the script'
+}
+finally { foreach ($tab in $tabs.Items) { if ($tab.Script) { $tab.Close() } }; $env:PWSH_USER_SCRIPTS=$before; $folder.Delete($true) }
 'PASS Settings and the workspace open without stopping the sound, and both lead back to the same app'

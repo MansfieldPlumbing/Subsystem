@@ -5,7 +5,9 @@ param([Parameter(Mandatory)][string] $PscPath,[string] $ImageDirectory)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $source = Join-Path $PSScriptRoot '../scripts/graphics/Kokoroku.ps1'
-$scope = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $source).ProviderPath,[ref]$null,[ref]$null)
+$parseErrors = $null
+$scope = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $source).ProviderPath,[ref]$null,[ref]$parseErrors)
+if ($parseErrors.Count) { throw "The app does not parse: $($parseErrors[0])" }
 $names = [string[]]@($scope.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TypeDefinitionAst] } | ForEach-Object Name)
 $stage = [IO.Directory]::CreateTempSubdirectory('subsystem-kokoroku-')
 try {
@@ -241,10 +243,10 @@ Assert-That ($link.Skipped -eq 5 -and $link.Failure -eq '') "Skipped $($link.Ski
 'PASS text of any length is spoken in pieces, a refused piece is passed over, and the chosen voice is used'
 
 # Copied results: asked for by a tap, answered by the host, without the text.
-$app.Answer('ready',''); Assert-That ($app.Request() -ceq 'full' -and $app.Request() -ceq 'device' -and $app.Request() -ceq '') 'The app did not ask about the device'
+$app.Answer('ready',''); Assert-That ($app.Request() -ceq 'full' -and $app.Request() -ceq 'kept' -and $app.Request() -ceq 'device' -and $app.Request() -ceq "run`nStart-KokorokuLive" -and $app.Request() -ceq '') 'The app did not ask about the device'
 $app.Answer('device','Phone: Test 1'); [void](Show-Frame 'results')
 function Use-Button([int] $X,[int] $Y) { $app.Pointer(0,0,$X,$Y,0); $app.Pointer(1,0,$X,$Y,0) }
-Use-Button 450 460; Assert-That ($app.Request() -ceq 'conditions') 'Copy did not ask for conditions'
+Use-Button 100 460; Assert-That ($app.Request() -ceq 'conditions') 'Copy did not ask for conditions'
 $app.Answer('conditions','thermal throttling none')
 $report = $app.Request()
 if ($ImageDirectory) { [IO.File]::WriteAllText((Join-Path $ImageDirectory 'report.txt'),$report) }
@@ -321,7 +323,7 @@ function Read-Save([string] $Name) {
 }
 try {
     $app.Text = "Don't stop: the `u{201C}rain/harbor`u{201D} had stopped by the time we reached it."
-    Use-Button 250 400; $want = $app.Request()
+    Use-Button 400 460; $want = $app.Request()
     Assert-That ($want -ceq "create`nDont stop the rain harbor had stopped - Second.wav") "Asked for $want"
     Assert-That (!$link.Active) 'Saving started before a place was picked'
     $app.Text = 'Changed meanwhile'; Open-Save 'all.wav'; $request = $link.Take(0)
@@ -352,6 +354,18 @@ try {
 }
 finally { $folder.Delete($true); [void](Show-Screen 'last' 512 512) }
 "PASS saved WAV files hold exactly the speech, whole or stopped; a full disk and the size limit are reported; writing costs $([Math]::Round($extra/400,2)) ms per second of speech"
+
+# The text outlives the app: kept when it leaves the front, asked for at a start.
+while ($app.Request()) { }
+$app.Input(4); $app.Text = 'Kept words'; $app.Caret = 4; $app.Answer('compose',' my'); $app.Answer('pause','')
+Assert-That ($app.Request() -ceq "keep`nKept my words" -and $app.Request() -ceq '') 'The text was not kept'
+$app.Answer('compose',''); $app.Answer('pause',''); Assert-That ($app.Request() -ceq "keep`nKept words") 'A change was not kept'
+$app.Answer('pause',''); Assert-That ($app.Request() -ceq '') 'The same text was kept twice'
+$again = [Activator]::CreateInstance($app.GetType()); $sample = $again.Text; $again.Answer('kept',''); $again.Answer('pause','')
+Assert-That ($again.Text -ceq $sample -and $again.Request() -ceq '') 'The sample text was kept as the person''s'
+$again.Answer('kept','Kept words'); [void]$again.Frame($pixels,512,512,0.016); Assert-That ($again.Text -ceq 'Kept words' -and $again.Screen -eq 0) 'The kept text did not come back'
+$app.Leave(0); while ($app.Request()) { }
+"PASS typed text is kept when the app leaves the front and comes back at the next start"
 
 # Voices are whatever the generator supplies.
 $link.SetVoices([string[]]@(1..9 | ForEach-Object { "v$_" }),[string[]]@(1..9 | ForEach-Object { "Voice $_" }))

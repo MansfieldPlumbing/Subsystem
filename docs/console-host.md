@@ -218,7 +218,11 @@ and the rest is its text. Results come back through `Answer`. An app
 with this pair skips the first page with Open in tab and starts in its tab, so
 PowerShell starts with it. It should still wait for `ready` before offering any
 of this. Other apps keep the first page and the 512 by 512 surface. Android's
-Back goes to `Key` as code 4 first.
+Back goes to `Key` as code 4 first. If the app declines both the press and the
+release, the task goes to the background. Android 16 and later no longer send
+Back as a key; `Register-BackHandler` receives it and passes it on as one.
+When the app leaves the foreground it gets the answer `pause`, the last moment
+to ask for `keep`.
 
 | Request | Answer |
 | --- | --- |
@@ -229,6 +233,8 @@ Back goes to `Key` as code 4 first.
 | `copy` and text | `copied` |
 | `open` | Android's file picker for one text file, then its text as `document`. Nothing if the user goes back. Files over 1 MB are refused |
 | `create` and a name | The same picker for a new sound file, then the number of the open, empty file as `file`. The app closes it |
+| `run` and a name | Nothing. Runs that script from the user's scripts in a tab of its own, behind the app |
+| `keep` and text, `kept` | One text kept for this app until it asks for it back as `kept`, empty if there is none. It stays in the app's private storage, outside Android's backups |
 | `device` | App build, phone model, chip, Android and runtime versions. No serial number, account or name |
 | `conditions` | Thermal state and processor clocks at that moment |
 
@@ -273,7 +279,9 @@ scripts/apps/Start-KokorokuLive.ps1 opens that session inside the app: DSP
 search path, unsigned session, generator library, shared memory, front end
 workers, then the connection. It expects the generator files in `files/kokoro`
 of the app, in the layout Kokoroku's tools/Invoke-GeneratorTailProbe.ps1 -Live
-makes, and lists any that are missing. It is a draft. It has run on a PC with
+makes, and lists any that are missing. tools/Install-KokorokuGenerator.ps1 puts
+them there, with both scripts, and the app runs Start-KokorokuLive at its start
+if it is installed. It is a draft. It has run on a PC with
 the real front end and a stand-in for libcdsprpc.so, through 75 seconds of
 silence in one generator call, and gave back all shared memory. It has not run
 on a phone.

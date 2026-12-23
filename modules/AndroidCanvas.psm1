@@ -885,6 +885,7 @@ $script:ClipIds = $null
 $script:PickIds = $null
 $script:PickDone = $script:PickRead = $null
 $script:PickLimit = 0
+$script:BackIds = $null
 $script:HapticIds = @{}
 $script:Audio = $null
 $script:KeyIds = $null
@@ -948,6 +949,19 @@ function Register-ActivityDestroyHandler {
     $type = Get-NativeDelegateType ([void]) @([IntPtr])
     $script:ActivityDestroyCallback = [Management.Automation.LanguagePrimitives]::ConvertTo($handler, $type)
     $Interop::WriteIntPtr($table, $slot, $Interop::GetFunctionPointerForDelegate($script:ActivityDestroyCallback))
+}
+
+function Register-ActivityPauseHandler {
+    <# Runs when the app leaves the foreground. Android may end the process any time after that, without another call. #>
+    param([Parameter(Mandatory)][scriptblock] $OnPause)
+    $script:OnActivityPause = $OnPause
+    $handler = {
+        param([IntPtr] $Activity)
+        try { & $script:OnActivityPause }
+        catch { try { Write-AndroidLog ('AndroidCanvas pause: ' + $_.Exception.Message) 6 } catch { } }
+    }
+    $script:ActivityPauseCallback = [Management.Automation.LanguagePrimitives]::ConvertTo($handler, (Get-NativeDelegateType ([void]) @([IntPtr])))
+    $Interop::WriteIntPtr($Interop::ReadIntPtr($script:Activity, 0), 3 * [IntPtr]::Size, $Interop::GetFunctionPointerForDelegate($script:ActivityPauseCallback))
 }
 
 # --- 6. System-bar insets ------------------------------------------------------------
@@ -1718,6 +1732,86 @@ function Register-InputHandler {
     $Interop::WriteIntPtr($table, 12 * [IntPtr]::Size, $Interop::GetFunctionPointerForDelegate($destroyed))  # onInputQueueDestroyed
 }
 
+function Get-AndroidApiLevel {
+    $get = Get-NativeExport 'libc.so' '__system_property_get' ([int]) @([IntPtr], [IntPtr])
+    $value = $Interop::AllocHGlobal(92)   # PROP_VALUE_MAX
+    try { Invoke-WithUtf8 'ro.build.version.sdk' { param($n) if ($get.Invoke($n, $value) -gt 0) { [int]$Interop::PtrToStringUTF8($value) } else { 0 } } }
+    finally { $Interop::FreeHGlobal($value) }
+}
+
+function Register-BackHandler {
+    <#
+        Android 16 (API 36) and later send Back to an OnBackInvokedCallback and
+        no longer as a key. This registers one and passes Back on to the input
+        handler as the key it used to be, so both kinds of Android reach the
+        same code. Back that nothing wants puts the app in the background, as
+        Android does with an app opened from the launcher. Older versions still
+        send the key, so nothing is registered there. Main thread only.
+    #>
+    if ((Get-AndroidApiLevel) -lt 36) { return }
+    $hostType = $null
+    foreach ($assembly in [AppDomain]::CurrentDomain.GetAssemblies()) {
+        $hostType = $assembly.GetType('Dev.MansfieldPlumbing.Pwsh.NativeHost')
+        if ($hostType) { break }
+    }
+    if (!$hostType) { throw 'This host cannot receive Back.' }
+    $j = $script:Jni
+    if ($null -eq $script:BackIds) {
+        $activity = Get-JavaClass 'android/app/Activity'; $proxy = Get-JavaClass 'java/lang/reflect/Proxy'
+        $integer = Get-JavaClass 'java/lang/Integer'; $boolean = Get-JavaClass 'java/lang/Boolean'
+        $script:BackIds = @{
+            Class = Get-JavaClass 'java/lang/Class'; Proxy = $proxy; Integer = $integer; Boolean = $boolean
+            Callback = Get-JavaClass 'android/window/OnBackInvokedCallback'
+            NewProxy = Get-JavaMethod $proxy 'newProxyInstance' '(Ljava/lang/ClassLoader;[Ljava/lang/Class;Ljava/lang/reflect/InvocationHandler;)Ljava/lang/Object;' -Static
+            Loader = Get-JavaMethod $activity 'getClassLoader' '()Ljava/lang/ClassLoader;'
+            Dispatcher = Get-JavaMethod $activity 'getOnBackInvokedDispatcher' '()Landroid/window/OnBackInvokedDispatcher;'
+            Register = Get-JavaMethod (Get-JavaClass 'android/window/OnBackInvokedDispatcher') 'registerOnBackInvokedCallback' '(ILandroid/window/OnBackInvokedCallback;)V'
+            Leave = Get-JavaMethod $activity 'moveTaskToBack' '(Z)Z'
+            Name = Get-JavaMethod (Get-JavaClass 'java/lang/reflect/Method') 'getName' '()Ljava/lang/String;'
+            BoxInteger = Get-JavaMethod $integer 'valueOf' '(I)Ljava/lang/Integer;' -Static
+            BoxBoolean = Get-JavaMethod $boolean 'valueOf' '(Z)Ljava/lang/Boolean;' -Static
+            NewArray = Get-JniFunction NewObjectArray $I @([int], $I, $I)
+            GetElement = Get-JniFunction GetObjectArrayElement $I @($I, [int])
+            IsSame = Get-JniFunction IsSameObject ([byte]) @($I, $I)
+        }
+    }
+    # Kept for the process: the receiver calls through this field.
+    $hostType.GetField('OnInvokeHandler').SetValue($null, [Func[IntPtr,IntPtr,IntPtr,IntPtr]]{
+        param($proxy, $method, $arguments)
+        $j = $script:Jni; $k = $script:BackIds; $none = [IntPtr]::Zero
+        $name = Invoke-JavaCall $j.CallObjectMethodA $method $k.Name
+        try { $call = ConvertFrom-JavaString $name } finally { Remove-JavaLocalRef $name }
+        # Android keeps callbacks in a map, which needs these two answered.
+        if ($call -ceq 'hashCode') { return [IntPtr](Invoke-JavaCall $j.CallStaticObjectMethodA $k.Integer $k.BoxInteger @([int]4)) }
+        if ($call -ceq 'equals') {
+            $other = $k.GetElement.Invoke($script:JniEnv, $arguments, 0)
+            try { $same = $k.IsSame.Invoke($script:JniEnv, $proxy, $other) -ne 0 } finally { Remove-JavaLocalRef $other }
+            return [IntPtr](Invoke-JavaCall $j.CallStaticObjectMethodA $k.Boolean $k.BoxBoolean @([bool]$same))
+        }
+        if ($call -ceq 'toString') { return [IntPtr](New-JavaString 'Subsystem Back') }
+        if ($call -cne 'onBackInvoked') { return $none }
+        $used = $false
+        try {
+            foreach ($action in 0, 1) {
+                if (& $script:HandleInput @{ Type = 'key'; Action = $action; KeyCode = 4; MetaState = 0; Unicode = 0 }) { $used = $true }
+            }
+            if ($null -ne $script:AfterInput) { & $script:AfterInput }
+        }
+        catch { Write-AndroidLog ('AndroidCanvas Back: ' + $_.Exception.Message) 6 }
+        if (!$used) { $null = Invoke-JavaCall $j.CallBooleanMethodA (Get-ActivityObject) $k.Leave @($true) }
+        return $none
+    })
+    $k = $script:BackIds; $refs = [Collections.Generic.List[IntPtr]]::new()
+    try {
+        $kinds = $k.NewArray.Invoke($script:JniEnv, 1, $k.Class, $k.Callback); Assert-NoJavaException 'NewObjectArray'; $refs.Add($kinds)
+        $loader = Invoke-JavaCall $j.CallObjectMethodA (Get-ActivityObject) $k.Loader; $refs.Add($loader)
+        $callback = Invoke-JavaCall $j.CallStaticObjectMethodA $k.Proxy $k.NewProxy @([IntPtr]$loader, [IntPtr]$kinds, [IntPtr](Get-ActivityObject)); $refs.Add($callback)
+        $dispatcher = Invoke-JavaCall $j.CallObjectMethodA (Get-ActivityObject) $k.Dispatcher; $refs.Add($dispatcher)
+        Invoke-JavaCall $j.CallVoidMethodA $dispatcher $k.Register @([int]0, [IntPtr]$callback)   # PRIORITY_DEFAULT
+    }
+    finally { foreach ($ref in $refs) { Remove-JavaLocalRef $ref } }
+}
+
 # Settings may already have received these callbacks before the console
 # registered its own handlers. Replay only live handles on the owning thread.
 function Connect-AndroidSurface([IntPtr] $Window, [IntPtr] $Queue) {
@@ -1732,6 +1826,6 @@ Export-ModuleMember -Function Connect-AndroidSurface, New-NativeFunction, Get-Na
     Open-AndroidEditor, Read-AndroidEditor, Close-AndroidEditor, Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Join-AndroidDeadKey, Get-AndroidTypeface, Get-AndroidSystemTypeface, Remove-AndroidTypeface,
     Add-CanvasPixels, Remove-CanvasPixels, Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,
-    Invoke-CanvasFrame, Register-WindowDrawHandler, Register-ActivityDestroyHandler, Get-AndroidProcessBindings,
+    Invoke-CanvasFrame, Register-WindowDrawHandler, Register-ActivityDestroyHandler, Register-ActivityPauseHandler, Register-BackHandler, Get-AndroidProcessBindings,
     Test-CanvasHardware, Test-CanvasDrawList, Invoke-CanvasDrawList, Save-CanvasState,
     Restore-CanvasState, Set-CanvasClip, Move-CanvasOrigin

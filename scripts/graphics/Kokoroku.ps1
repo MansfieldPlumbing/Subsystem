@@ -789,6 +789,8 @@ class Surface {
     [string] $Conditions
     # The text to save once the person has picked a place for it.
     [string] $Saving
+    # The text as the host last kept it for the next start.
+    [string] $Stored
 
     # The text screen. Lines holds where each wrapped line starts.
     [int] $Caret
@@ -825,6 +827,7 @@ class Surface {
         )
         $this.NextSample = 1
         $this.Text = $this.Samples[0]
+        $this.Stored = $this.Text
     }
 
     [string[]] Labels() { return [string[]]@('Kokoroku','Speak','Stop','Speed test','Text','Voice','Copy results','Save audio') }
@@ -900,7 +903,22 @@ class Surface {
             $this.Hosted = $true
             $this.Head = 52
             $this.Wants.Enqueue('full')
+            $this.Wants.Enqueue('kept')
             $this.Wants.Enqueue('device')
+            if ($this.Link.Generator.Length -eq 0) { $this.Wants.Enqueue('run'+[string][char]10+'Start-KokorokuLive') }
+        }
+        elseif ($Kind -ceq 'pause') {
+            [string] $now = $this.Shown()
+            if ($now -cne $this.Stored) { $this.Wants.Enqueue('keep'+[string][char]10+$now) }
+            $this.Stored = $now
+        }
+        elseif ($Kind -ceq 'kept') {
+            if ($Value.Length -eq 0 -or $Value.Length -gt [Surface]::LongestText) { return }
+            $this.Text = [Surface]::Tidy($Value)
+            $this.Stored = $this.Text
+            $this.Caret = $this.Text.Length
+            $this.FirstLine = 0
+            $this.Changed = $true
         }
         elseif ($Kind -ceq 'device') { $this.Device = $Value }
         elseif ($Kind -ceq 'conditions') {
@@ -1012,7 +1030,7 @@ class Surface {
         [double] $row = $this.Wide-40.0
         if ($X -lt 20.0 -or $X -ge 20.0+$row) { return 0 }
         # The text on the main screen opens the text screen.
-        if ($this.Screen -eq 0 -and $Y -ge $this.ParagraphTop()-6.0 -and $Y -lt 364.0+$this.Drop) { return 4 }
+        if ($this.Screen -eq 0 -and $Y -ge $this.ParagraphTop()-6.0 -and $Y -lt 364.0+$this.Drop) { return 2 }
         [int] $top = $this.Row(0)
         [int] $bottom = $this.Row(1)
         if ($Y -ge 372.0+$this.Drop -and $Y -lt 428.0+$this.Drop -and $top -gt 0) { return 1+[Math]::Min($top-1,[int][Math]::Floor(($X-20.0)*$top/$row)) }
@@ -1030,8 +1048,10 @@ class Surface {
         if ($Button -eq 11) { $this.Wants.Enqueue('settings'); return }
         if ($Button -eq 12) { $this.Wants.Enqueue('workspace'); return }
         if ($this.Screen -eq 0) {
-            if ($Button -eq 2) { $this.Input(7) }
-            else { $this.Input($Button) }
+            # Android's own notice about a copy covers the lower left for some
+            # seconds, so what is needed most is above it.
+            [int[]] $commands = [int[]]@(1,4,5,6,3,7)
+            $this.Input($commands[$Button-1])
             return
         }
         $this.Notice = ''
@@ -1358,7 +1378,7 @@ class Surface {
                 if ($this.Screen -eq 0 -and $index -eq 0) { $fill = [Surface]::Accent }
                 [int] $color = [Surface]::Paper
                 if ($fill -eq [Surface]::Accent) { $color = [Surface]::Night }
-                if ($this.Screen -eq 0 -and $index -lt 3 -and !$CanSpeak) { $fill = [Surface]::Panel; $color = [Surface]::Faint }
+                if ($this.Screen -eq 0 -and ($index -eq 0 -or $index -gt 3) -and !$CanSpeak) { $fill = [Surface]::Panel; $color = [Surface]::Faint }
                 if ($this.Pressed -eq $index+1) { $fill = [Surface]::Faint; $color = [Surface]::Paper }
                 $this.Ink.Box($left,372+$this.Drop+64*$which,$right-$left,56,$fill)
                 [string] $name = $Names[$index]
@@ -1538,7 +1558,7 @@ class Surface {
         [double] $until = $this.ParagraphTop()-14.0
         $this.Wave($low,$high,($from+$until)*0.5,($until-$from)*0.5-4.0)
         $this.Paragraph($words,$this.ParagraphTop(),$this.ParagraphRows())
-        [string[]] $names = [string[]]@('Speak','Save audio','Speed test','Text',('Voice: '+$voice),'Copy results')
+        [string[]] $names = [string[]]@('Speak','Text',('Voice: '+$voice),'Copy results','Speed test','Save audio')
         if ($running) { $names[0] = 'Stop' }
         $this.Buttons($names,($source.Length -gt 0))
         return $running

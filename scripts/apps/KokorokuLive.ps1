@@ -82,7 +82,7 @@ function Connect-KokorokuLive {
             $text = $request.Text
             $at = $pieces = $skipped = 0
             $before = @{}
-            foreach ($figure in 'LevelMs','PackMs','DspWaitMs') { $before[$figure] = [double]$Live[$figure] }
+            foreach ($figure in 'FrontMs','LevelMs','PackMs','DspWaitMs') { $before[$figure] = [double]$Live[$figure] }
             $wanted = $true
             while ($wanted) {
                 # A few pieces ahead keep every worker busy, however long the text is.
@@ -135,10 +135,11 @@ function Connect-KokorokuLive {
                     }
                     if (!$Live.Waiting.Count -and $Live.Feed.Flushed -and !$Live.Feed.Ready() -and $Live.Taken -eq $Live.Feed.Next) { break }
                     foreach ($one in $Live.Crew) { if ($one.Working.IsCompleted) { throw 'A front end worker stopped' } }
-                    [Threading.Thread]::Sleep(0)
+                    # Until a worker is done, or a millisecond: the processors are the front end's.
+                    if ($Live.Wake) { [void]$Live.Wake.WaitOne(1) } else { [Threading.Thread]::Sleep(0) }
                 }
             }
-            $figures = foreach ($figure in 'LevelMs','PackMs','DspWaitMs') { "$figure $(([double]$Live[$figure]-$before[$figure]).ToString('F1',[Globalization.CultureInfo]::InvariantCulture))" }
+            $figures = foreach ($figure in 'FrontMs','LevelMs','PackMs','DspWaitMs') { "$figure $(([double]$Live[$figure]-$before[$figure]).ToString('F1',[Globalization.CultureInfo]::InvariantCulture))" }
             $Link.Note($request.Id,"$pieces pieces, $($figures -join ', ')")
             if ($wanted) {
                 if (!$pieces) { $Link.Fail($request.Id,'There is nothing to say in this text') }

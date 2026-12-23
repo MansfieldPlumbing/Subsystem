@@ -2335,7 +2335,10 @@ function Add-NativePeerMethods {
         @{ Name = 'OnActivityResult'; JavaName = 'n_onActivityResult'; Descriptor = '(IILandroid/content/Intent;)V'
            Delegate = [Action[int,int,IntPtr]]; Parameters = [type[]]@([int], [int], [IntPtr]) },
         @{ Name = 'OnRequestPermissionsResult'; JavaName = 'n_onRequestPermissionsResult'; Descriptor = '(I[Ljava/lang/String;[I)V'
-           Delegate = [Action[int,IntPtr,IntPtr]]; Parameters = [type[]]@([int], [IntPtr], [IntPtr]) }
+           Delegate = [Action[int,IntPtr,IntPtr]]; Parameters = [type[]]@([int], [IntPtr], [IntPtr]) },
+        # java.lang.reflect.InvocationHandler: lets PowerShell implement any Java interface.
+        @{ Name = 'OnInvoke'; JavaName = 'invoke'; Descriptor = '(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;'
+           Delegate = [Func[IntPtr,IntPtr,IntPtr,IntPtr]]; Parameters = [type[]]@([IntPtr], [IntPtr], [IntPtr]); Return = [IntPtr] }
     )
     foreach ($callback in $callbacks) {
         $field = $Owner.DefineField(($callback.Name + 'Handler'), $callback.Delegate, [Reflection.FieldAttributes]'Public,Static')
@@ -2345,21 +2348,23 @@ function Add-NativePeerMethods {
             $parameters += [Linq.Expressions.Expression]::Parameter($callback.Parameters[$index], "argument$index")
         }
         $handler = [Linq.Expressions.Expression]::Field($null, $field)
+        $returns = if ($callback.Return) { $callback.Return } else { [void] }
+        $nothing = [Linq.Expressions.Expression]::Default($returns)
         $body = [Linq.Expressions.Expression]::TryCatch(
-            [Linq.Expressions.Expression]::IfThen(
+            [Linq.Expressions.Expression]::Condition(
                 [Linq.Expressions.Expression]::NotEqual($handler, [Linq.Expressions.Expression]::Constant($null, $callback.Delegate)),
-                (New-ClrCall $handler ($callback.Delegate.GetMethod('Invoke')) $parameters[2..4])),
+                (New-ClrCall $handler ($callback.Delegate.GetMethod('Invoke')) $parameters[2..4]), $nothing, $returns),
             [Linq.Expressions.Expression]::Catch([Exception],
                 [Linq.Expressions.Expression]::TryCatch((New-ClrBlock @() @(
                     (New-StaticCall $LogWrite @(
                         (New-ClrConstant $ErrorPriority ([int])),
                         (New-ClrConstant 'Pwsh' ([string])),
                         (New-ClrConstant ($callback.Name + ' PowerShell handler failed.') ([string])))),
-                    [Linq.Expressions.Expression]::Empty())),
-                    [Linq.Expressions.Expression]::Catch([Exception], [Linq.Expressions.Expression]::Empty()))))
+                    $nothing)),
+                    [Linq.Expressions.Expression]::Catch([Exception], $nothing))))
         $parameterTypes = [type[]](@([IntPtr], [IntPtr]) + $callback.Parameters)
-        $actionType = [Action``5].MakeGenericType($parameterTypes)
-        $receiver = Add-PersistedMethod $Owner ($callback.Name + 'Receiver') $publicStatic ([void]) $parameterTypes `
+        $actionType = if ($callback.Return) { [Func``6].MakeGenericType($parameterTypes + $returns) } else { [Action``5].MakeGenericType($parameterTypes) }
+        $receiver = Add-PersistedMethod $Owner ($callback.Name + 'Receiver') $publicStatic $returns $parameterTypes `
             $actionType $parameters $body
         $attribute = [Runtime.InteropServices.UnmanagedCallersOnlyAttribute]
         $receiver.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new(
@@ -2764,7 +2769,7 @@ function Test-NativePeerMethods {
             } },
             @{ Name = 'RegisterNatives'; Return = [int]; Parameters = [type[]]@([IntPtr], [IntPtr], [IntPtr], [int]); Body = {
                 param($env, $peerClass, $methods, $count)
-                if ($count -ne 2 -or $peerClass -ne [IntPtr]0x5678) { $fixture.Errors.Add('Incorrect native registration.'); return -1 }
+                if ($count -ne 3 -or $peerClass -ne [IntPtr]0x5678) { $fixture.Errors.Add('Incorrect native registration.'); return -1 }
                 $fixture.Registrations++
                 for ($index = 0; $index -lt $count; $index++) {
                     $fixture.Names += [Runtime.InteropServices.Marshal]::PtrToStringUTF8(
@@ -2796,8 +2801,8 @@ function Test-NativePeerMethods {
                 [Runtime.InteropServices.Marshal]::GetFunctionPointerForDelegate($callback))
         }
         $null = $bind.Invoke($null, [object[]]@($activityPointer))
-        if (($fixture.Names -join ',') -cne 'n_onActivityResult,n_onRequestPermissionsResult' -or
-            ($fixture.Descriptors -join ',') -cne '(IILandroid/content/Intent;)V,(I[Ljava/lang/String;[I)V') {
+        if (($fixture.Names -join ',') -cne 'n_onActivityResult,n_onRequestPermissionsResult,invoke' -or
+            ($fixture.Descriptors -join ',') -cne '(IILandroid/content/Intent;)V,(I[Ljava/lang/String;[I)V,(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;') {
             throw 'Emitted native registrations disagree with the Java peer.'
         }
         $hostType.GetField('OnActivityResultHandler').SetValue($null,
@@ -2811,7 +2816,17 @@ function Test-NativePeerMethods {
         $permissionReceiver = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer($fixture.Pointers[1], $permissionType)
         $permissionReceiver.Invoke($envPointer, [IntPtr]0x1234, 1002, [IntPtr]0x1357, [IntPtr]0x2468)
         if ($fixture.Callback -cne '1001,-1,9320' -or $fixture.Permissions -cne '1002,4951,9320') { throw 'Native receivers did not reach PowerShell.' }
+        $invokeType = & $newDelegate 'Invoke' ([IntPtr]) ([type[]]@([IntPtr], [IntPtr], [IntPtr], [IntPtr], [IntPtr]))
+        $invokeReceiver = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer($fixture.Pointers[2], $invokeType)
+        $invoke = { $invokeReceiver.Invoke($envPointer, [IntPtr]0x1234, [IntPtr]3, [IntPtr]40, [IntPtr]500).ToInt64() }
+        $answers = @(& $invoke)
+        $hostType.GetField('OnInvokeHandler').SetValue($null, [Func[IntPtr,IntPtr,IntPtr,IntPtr]]{
+            param($proxy, $method, $arguments) [IntPtr]($proxy.ToInt64() + $method.ToInt64() + $arguments.ToInt64()) })
+        $answers += & $invoke
         # A thrown handler must never unwind across a JNI native boundary.
+        $hostType.GetField('OnInvokeHandler').SetValue($null, [Func[IntPtr,IntPtr,IntPtr,IntPtr]]{ throw 'Deliberate peer handler failure.' })
+        $answers += & $invoke
+        if (($answers -join ',') -cne '0,543,0') { throw "The interface receiver answered $($answers -join ',')." }
         $hostType.GetField('OnActivityResultHandler').SetValue($null,
             [Action[int,int,IntPtr]]{ throw 'Deliberate peer handler failure.' })
         $resultReceiver.Invoke($envPointer, [IntPtr]0x1234, 0, 0, [IntPtr]::Zero)
@@ -2829,7 +2844,7 @@ function Test-NativePeerMethods {
             throw "Owned peer cleanup failed: $($fixture.Errors -join '; ')"
         }
         Test-DocumentImportMethods -Owner $hostType -CheckDirectory $CheckDirectory
-        Write-Host '[PASS] Owned peer self-test: two native callbacks, handler exception contained, registration failure rejected, Java exception cleared, three local references released; CoreLib only.' -ForegroundColor Green
+        Write-Host '[PASS] Owned peer self-test: three native callbacks, handler exception contained, registration failure rejected, Java exception cleared, three local references released; CoreLib only.' -ForegroundColor Green
     }
     finally {
         [GC]::KeepAlive($roots)
@@ -7197,10 +7212,14 @@ function New-JavaPeerDex {
         @{ Class = $ClassDescriptor; Name = 'onRequestPermissionsResult'; Proto = $permissionProto },
         @{ Class = $ClassDescriptor; Name = 'n_onRequestPermissionsResult'; Proto = $permissionProto }
     )
-    $interfaces = @()
-    $protos = @($voidProto, $resultProto, $permissionProto, $loadProto)
+    # A java.lang.reflect.Proxy over this handler implements interfaces that
+    # older Android versions lack, which the class itself could not name.
+    $interfaces = @('Ljava/lang/reflect/InvocationHandler;')
+    $invokeProto = @{ Shorty = 'LLLL'; Return = 'Ljava/lang/Object;'; Parameters = @('Ljava/lang/Object;', 'Ljava/lang/reflect/Method;', '[Ljava/lang/Object;') }
+    $methods += @{ Class = $ClassDescriptor; Name = 'invoke'; Proto = $invokeProto }
+    $protos = @($voidProto, $resultProto, $permissionProto, $loadProto, $invokeProto)
     if ($SettingsFirst) {
-        $interfaces = @('Landroid/view/View$OnClickListener;')
+        $interfaces += 'Landroid/view/View$OnClickListener;'
         $click = @{ Shorty = 'VL'; Return = 'V'; Parameters = @('Landroid/view/View;') }
         $protos += $click
         $methods += @{ Class = $ClassDescriptor; Name = 'onClick'; Proto = $click }
@@ -7311,7 +7330,7 @@ function New-JavaPeerDex {
         AccessFlags = @{
             '<clinit>' = 0x10008; '<init>' = 0x10001
             'n_onActivityResult' = 0x0102; 'n_onRequestPermissionsResult' = 0x0102
-            'run' = 0x0101; 'onTouch' = 0x0101; 'onKey' = 0x0101
+            'invoke' = 0x0101; 'run' = 0x0101; 'onTouch' = 0x0101; 'onKey' = 0x0101
             'onClick' = 0x0101; 'onActivityResult' = 0x0004; 'onRequestPermissionsResult' = 0x0001
         }
     }
@@ -7583,19 +7602,18 @@ function Test-JavaPeerDex {
     $classOffset = [int][BitConverter]::ToUInt32($Dex, 100)
     if ($types[[int][BitConverter]::ToUInt32($Dex, $classOffset)] -cne $ExpectedDescriptor -or
         $types[[int][BitConverter]::ToUInt32($Dex, $classOffset + 8)] -cne 'Landroid/app/NativeActivity;' -or
-        [BitConverter]::ToUInt32($Dex, $classOffset + 12) -eq 0 -ne (!$SettingsFirst)) { throw 'Incorrect owned NativeActivity class shape.' }
-    if ($SettingsFirst) {
-        $offset = [int][BitConverter]::ToUInt32($Dex,$classOffset+12)
-        $expected = @('Landroid/view/View$OnClickListener;')
-        if ($SurfacePath) { $expected += 'Landroid/view/View$OnKeyListener;', 'Landroid/view/View$OnTouchListener;', 'Ljava/lang/Runnable;' }
-        if ([BitConverter]::ToUInt32($Dex,$offset) -ne $expected.Count) { throw 'Peer interface count' }
-        for ($i=0;$i -lt $expected.Count;$i++) {
-            if ($types[[BitConverter]::ToUInt16($Dex,$offset+4+2*$i)] -cne $expected[$i]) { throw 'Peer interface mismatch' }
-        }
+        [BitConverter]::ToUInt32($Dex, $classOffset + 12) -eq 0) { throw 'Incorrect owned NativeActivity class shape.' }
+    $offset = [int][BitConverter]::ToUInt32($Dex,$classOffset+12)
+    $expected = @('Ljava/lang/reflect/InvocationHandler;')
+    if ($SettingsFirst) { $expected += 'Landroid/view/View$OnClickListener;' }
+    if ($SurfacePath) { $expected += 'Landroid/view/View$OnKeyListener;', 'Landroid/view/View$OnTouchListener;', 'Ljava/lang/Runnable;' }
+    if ([BitConverter]::ToUInt32($Dex,$offset) -ne $expected.Count) { throw 'Peer interface count' }
+    for ($i=0;$i -lt $expected.Count;$i++) {
+        if ($types[[BitConverter]::ToUInt16($Dex,$offset+4+2*$i)] -cne $expected[$i]) { throw 'Peer interface mismatch' }
     }
     $cursor = [int][BitConverter]::ToUInt32($Dex, $classOffset + 24)
     $counts = @(for ($index = 0; $index -lt 4; $index++) { & $readUleb ([ref]$cursor) })
-    $shape = if ($SurfacePath) { '0,0,4,6' } elseif ($SettingsFirst) { '0,0,4,3' } else { '0,0,4,2' }
+    $shape = if ($SurfacePath) { '0,0,4,7' } elseif ($SettingsFirst) { '0,0,4,4' } else { '0,0,4,3' }
     if (($counts -join ',') -cne $shape) { throw "Expected owned peer fields and methods $shape." }
     $methodOffset = [int][BitConverter]::ToUInt32($Dex, 92)
     $readMethods = [ordered]@{}
@@ -7615,6 +7633,7 @@ function Test-JavaPeerDex {
     foreach ($name in @('<init>', '<clinit>', 'onActivityResult', 'n_onActivityResult', 'onRequestPermissionsResult', 'n_onRequestPermissionsResult')) {
         if (-not $readMethods.Contains($name)) { throw "The owned peer lacks $name." }
     }
+    if (!$readMethods.Contains('invoke') -or $readMethods.invoke.Flags -ne 0x101) { throw 'The owned peer lacks native invoke.' }
     if ($SurfacePath) {
         foreach ($name in 'run','onTouch','onKey') {
             if (!$readMethods.Contains($name) -or $readMethods[$name].Flags -ne 0x101) { throw "Surface peer lacks $name." }
