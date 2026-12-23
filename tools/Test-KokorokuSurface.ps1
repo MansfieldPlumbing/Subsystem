@@ -1,0 +1,200 @@
+#requires -Version 7.7
+# Compile the Kokoroku Surface with PSC and exercise it on this computer with a
+# test tone in place of the generator. No phone and no Kokoroku checkout needed.
+param([Parameter(Mandatory)][string] $PscPath,[string] $ImageDirectory)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$source = Join-Path $PSScriptRoot '../scripts/graphics/Kokoroku.ps1'
+$scope = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $source).ProviderPath,[ref]$null,[ref]$null)
+$names = [string[]]@($scope.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TypeDefinitionAst] } | ForEach-Object Name)
+$stage = [IO.Directory]::CreateTempSubdirectory('subsystem-kokoroku-')
+try {
+    $image = Join-Path $stage.FullName 'Pwsh.Surface.dll'
+    $null = & (Resolve-Path $PscPath).ProviderPath -Mode Compile -SourceAst $scope -DeclarationsOnly -Deterministic -ClassNames $names -OutputPath $image
+    $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($image))
+}
+finally { $stage.Delete($true) }
+if (@($assembly.GetReferencedAssemblies().Name) -cne 'System.Private.CoreLib') { throw 'Unexpected app dependency' }
+$linkType = $assembly.GetType('KokorokuLink',$true)
+$app = [Activator]::CreateInstance($assembly.GetType('Surface',$true))
+$link = $linkType::Current
+$pixels = [int[]]::new(512*512)
+$buffer = [int16[]]::new(4096)
+
+function Assert-That([bool] $Condition,[string] $Message) { if (!$Condition) { throw $Message } }
+function Show-Frame([string] $Name) {
+    $more = $app.Frame($pixels,512,512,0.016)
+    if ($ImageDirectory) {
+        $bytes = [byte[]]::new($pixels.Length*4)
+        [Buffer]::BlockCopy($pixels,0,$bytes,0,$bytes.Length)
+        [IO.File]::WriteAllBytes((Join-Path $ImageDirectory "$Name.bgra"),$bytes)
+    }
+    return $more
+}
+function New-Tone([int] $Count) {
+    $tone = [float[]]::new($Count)
+    for ($i=0; $i -lt $Count; $i++) { $tone[$i] = [float](0.5*[Math]::Sin(2*[Math]::PI*440*$i/24000)) }
+    return ,$tone
+}
+# Act as the generator and the host in turn, on one thread, so results repeat.
+function Receive-Speech([float[]] $Samples,[int[]] $Pieces) {
+    $request = $link.Take(0)
+    Assert-That ($null -ne $request) 'The request did not reach the generator'
+    $all = [Collections.Generic.List[int16]]::new()
+    $sent = 0; $turn = 0
+    while ($true) {
+        if ($sent -lt $Samples.Length) {
+            $want = [Math]::Min($Pieces[$turn++ % $Pieces.Length],$Samples.Length-$sent)
+            $took = $link.Offer($request.Id,$Samples,$sent,$want,0)
+            Assert-That ($took -ge 0) 'A live request was refused'
+            $sent += $took
+            if ($sent -eq $Samples.Length) { $link.Finish($request.Id) }
+        }
+        $count = $app.ReadAudioPcm16($buffer,2048)
+        if ($count) { $all.AddRange([ArraySegment[int16]]::new($buffer,0,2*$count)) }
+        elseif ($sent -eq $Samples.Length) { break }
+    }
+    return ,$all.ToArray()
+}
+
+# Without a generator nothing starts and no figure is drawn.
+Assert-That (!(Show-Frame 'disconnected')) 'An idle app asked to animate'
+$app.Input(1); $app.Input(3)
+Assert-That (!$link.Active) 'Speech started without a generator'
+$link.Attach('Test tone')
+Assert-That (!(Show-Frame 'ready')) 'A ready app asked to animate'
+'PASS nothing starts and nothing is measured without a generator'
+
+# One tone, cut two ways, must give the same sound, at the right pitch and level.
+$tone = New-Tone 100000
+$app.Pointer(0,0,60,450,0); $app.Pointer(1,0,60,450,0)
+$whole = Receive-Speech $tone @(100000)
+Assert-That (!$link.Active -and !(Show-Frame 'spoken')) 'Finished speech kept animating'
+Assert-That ($link.Say('again')) 'Say was refused'
+$pieces = Receive-Speech $tone @(1,7,300,4096,33,9000)
+Assert-That ([Linq.Enumerable]::SequenceEqual($whole,$pieces)) 'Piece sizes changed the sound'
+$spoken = [int][Math]::Ceiling(100000*147/80)
+Assert-That ($whole.Length -eq 2*($spoken+8192)) "Expected $spoken frames and the closing silence, got $($whole.Length/2)"
+$noise = 0.0; $signal = 0.0
+for ($i=100; $i -lt $spoken-100; $i++) {
+    $ideal = 0.5*[Math]::Sin(2*[Math]::PI*440*$i/44100)
+    $actual = $whole[2*$i]/32767.0
+    if ($whole[2*$i] -ne $whole[2*$i+1]) { throw 'Channels differ' }
+    $noise += ($actual-$ideal)*($actual-$ideal); $signal += $ideal*$ideal
+}
+$ratio = 10*[Math]::Log10($signal/$noise)
+Assert-That ($ratio -gt 80) "Resampled tone is only $ratio dB clean"
+"PASS any piece size gives identical sound; 24 kHz to 44.1 kHz is $([int]$ratio) dB clean; the last word is followed by silence"
+
+# A pause in the input keeps the request open and loses nothing.
+[void]$link.Say('gap'); $request = $link.Take(0)
+Assert-That ($link.Offer($request.Id,$tone,0,2400,0) -eq 2400) 'Offer was refused'
+$first = $app.ReadAudioPcm16($buffer,2048)+$app.ReadAudioPcm16($buffer,2048)+$app.ReadAudioPcm16($buffer,2048)
+Assert-That ($app.ReadAudioPcm16($buffer,2048) -eq 0 -and $link.Active -and (Show-Frame 'speaking')) 'A gap ended the speech'
+Assert-That ($link.Offer($request.Id,$tone,2400,2400,0) -eq 2400 -and $app.ReadAudioPcm16($buffer,2048) -gt 0) 'Speech did not resume'
+"PASS a gap after $first frames keeps the request open"
+
+# Stop, on touch. The generator learns of it at its next call.
+$app.Pointer(0,0,60,450,0)
+Assert-That (!$link.Active -and $app.ReadAudioPcm16($buffer,2048) -eq 0) 'Sound continued after Stop'
+Assert-That (Show-Frame 'stopping') 'The app stopped watching for the generator'
+Assert-That ($link.Offer($request.Id,$tone,4800,2400,0) -eq -1 -and !$link.IsWanted($request.Id)) 'Stopped speech was accepted'
+Assert-That (!(Show-Frame 'stopped') -and $link.StopSeenAt -ge $link.StoppedAt) 'The stop was not measured'
+$app.Pointer(1,0,60,450,0)
+Assert-That (!$link.Active) 'Releasing Stop started speech'
+
+# Interrupting with new speech drops everything from the old request.
+[void]$link.Say('old'); $old = $link.Take(0)
+[void]$link.Offer($old.Id,$tone,0,24000,0)
+[void]$link.Say('new'); $new = $link.Take(0)
+Assert-That ($new.Text -ceq 'new' -and $link.Offer($old.Id,$tone,0,100,0) -eq -1) 'The old request survived'
+$quiet = [float[]]::new(4800); [void]$link.Offer($new.Id,$quiet,0,4800,0)
+$count = $app.ReadAudioPcm16($buffer,2048)
+Assert-That ($count -gt 0 -and !(@($buffer[0..(2*$count-1)]) -ne 0)) 'Old sound leaked into new speech'
+$app.Pointer(3,-1,0,0,0)
+Assert-That (!$link.Active) 'Closing the view left speech running'
+'PASS stop and interruption take effect at the next call and leak no sound'
+
+# Positions far past 32 bits: 60 hours into one request.
+[void]$link.Say('long'); $request = $link.Take(0)
+$far = [long]60*3600*24000
+$link.Written = $far; $link.Released = $far-15
+[void]$app.ReadAudioPcm16($buffer,2048)
+$app.Player.Position = $far; $app.Player.Phase = 0
+Assert-That ($link.Offer($request.Id,$tone,0,24000,0) -eq 24000) 'Long request refused samples'
+$count = $app.ReadAudioPcm16($buffer,2048)
+Assert-That ($count -eq 2048 -and [Linq.Enumerable]::SequenceEqual([int16[]]$buffer[200..4095],[int16[]]$whole[200..4095])) 'Sound changed 60 hours in'
+$link.Stop()
+'PASS one request continues correctly 60 hours in'
+
+# The speed figure comes from another thread's real arrival times.
+$worker = [PowerShell]::Create()
+[void]$worker.AddScript({
+    param($Link,$Tone)
+    $request = $Link.Take(10000)
+    $sent = 0
+    while ($sent -lt $Tone.Length) {
+        Start-Sleep -Milliseconds 100
+        $sent += $Link.Offer($request.Id,$Tone,$sent,[Math]::Min(24000,$Tone.Length-$sent),1000)
+    }
+    $Link.Finish($request.Id)
+}).AddArgument($link).AddArgument((New-Tone 240000))
+try {
+    $app.Input(3)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $run = $worker.BeginInvoke()
+    while (Show-Frame 'testing') { if ($clock.ElapsedMilliseconds -gt 20000) { throw 'The speed test did not finish' } }
+    $seconds = $clock.Elapsed.TotalSeconds
+    [void]$worker.EndInvoke($run)
+    if ($worker.HadErrors) { throw $worker.Streams.Error[0] }
+}
+finally { $worker.Dispose() }
+[void](Show-Frame 'tested')
+$shown = 10000/$linkType::Milliseconds($link.RequestedAt,$link.LastArrivalAt)
+Assert-That ($link.Written -eq 240000 -and [Math]::Abs($shown-10/$seconds)/$shown -lt 0.1) "Showed $shown times real time, measured $(10/$seconds)"
+'PASS the speed figure matches an independent clock within 10 percent'
+
+# The connection script, with stand-ins for the four live session functions it
+# calls. Each step makes 200 ms of a marker sound, one value per request.
+. "$PSScriptRoot/../scripts/apps/KokorokuLive.ps1"
+$live = @{Waiting=[Collections.Generic.Queue[object]]::new();Sound=[Collections.Generic.List[byte[]]]::new();Taken=0;Said=0;Starts=0;Stops=0;Clears=0;Feed=$null}
+$live.Feed = [pscustomobject]@{Flushed=$true;Next=0} | Add-Member -PassThru ScriptMethod Ready { $false }
+function Start-KokoroLive($Live) { $Live.Starts++ }
+function Add-KokoroLiveText($Live,[string[]] $Text) { $Live.Said++; foreach ($i in 1..$(if ($Text[0] -ceq 'long') { 500 } else { 5 })) { $Live.Waiting.Enqueue($i) } }
+function Step-KokoroLive($Live) {
+    if (!$Live.Waiting.Count) { return $false }
+    [void]$Live.Waiting.Dequeue()
+    $marks = [int16[]]::new(4800); [Array]::Fill($marks,[int16](1000*$Live.Said))
+    $bytes = [byte[]]::new(9600); [Buffer]::BlockCopy($marks,0,$bytes,0,9600); $Live.Sound.Add($bytes)
+    return $true
+}
+function Clear-KokoroLive($Live) { $Live.Clears++; $Live.Waiting.Clear() }
+function Wait-KokoroLive($Live,[switch] $Stop) { $Live.Stops++ }
+$script:Turn = 0
+$act = {
+    # Runs between requests: speak, then interrupt a long request part way.
+    $script:Turn++
+    if ($script:Turn -eq 1) { [void]$link.Test('short') }
+    elseif ($script:Turn -eq 2) { Assert-That ($link.Written -eq 24000 -and !$link.Active) 'The session lost sound'; [void]$link.Say('long') }
+    elseif ($script:Turn -ge 4) { return $true }
+    return $false
+}
+$listener = [PowerShell]::Create()
+[void]$listener.AddScript({ param($Link)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (!($Link.Active -and $Link.Request.Text -ceq 'long' -and $Link.Room() -eq 0)) { if ($clock.ElapsedMilliseconds -gt 20000) { throw 'The buffer never filled' }; Start-Sleep -Milliseconds 5 }
+    [void]$Link.Test('answer')
+}).AddArgument($link)
+$interrupting = $listener.BeginInvoke()
+Connect-KokorokuLive -Link $link -Live $live -Name 'Stand-in' -Until $act
+[void]$listener.EndInvoke($interrupting); if ($listener.HadErrors) { throw $listener.Streams.Error[0] }; $listener.Dispose()
+Assert-That ($live.Starts -eq 1 -and $live.Stops -eq 1 -and $live.Clears -eq 1 -and $live.Said -eq 3) "Starts $($live.Starts), stops $($live.Stops), clears $($live.Clears), requests $($live.Said)"
+Assert-That ($link.Written -eq 24000 -and $link.Generator -eq '') 'The answer was not complete, or the session stayed attached'
+'PASS the connection script speaks, is interrupted part way, answers, and shuts down once'
+
+$link.Attach('Test tone')
+$link.Fail(0,'ignored'); Assert-That ($link.Failure -eq '') 'A stale failure was shown'
+[void]$link.Say('x'); $request = $link.Take(0); $link.Fail($request.Id,'The DSP refused the program')
+[void](Show-Frame 'failed')
+Assert-That (!$link.Active) 'A failed request stayed open'
+'PASS failures end the request and are shown'

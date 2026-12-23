@@ -68,6 +68,10 @@ param(
     [string] $PscPath = '',
     [switch] $SettingsFirst,
     [string] $SurfacePath = '',
+    # A library the phone's maker publishes to apps, such as libcdsprpc.so for
+    # the Hexagon DSP. Optional at install: other phones still accept the app.
+    [ValidatePattern('^(lib[A-Za-z0-9_.+-]+\.so)?$')]
+    [string] $DeviceLibrary = '',
 
     [string[]] $NativeExecutable = @(),
     [string[]] $NativeExecutableSha256 = @(),
@@ -140,6 +144,7 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
         'cachedirectory'                        { $CacheDirectory = & $value }
         'outputdirectory'                       { $OutputDirectory = & $value }
         'surfacepath'                           { $SurfacePath = & $value }
+        'devicelibrary'                         { $DeviceLibrary = & $value }
         'diagnosticpackagename'                { $DiagnosticPackageName = & $value }
         'settingsfirst'                         { $SettingsFirst = $true }
         'pscpath'                               { $PscPath = & $value }
@@ -241,6 +246,8 @@ OPTIONS
                               9  Sign the APK with Signature Scheme v2
   -OutputDirectory <path>   Where emitted artifacts are written.
   -SurfacePath <path>      Compile a trusted Surface script and launch it before Settings.
+  -DeviceLibrary <name>    Ask Android for a library the phone's maker publishes,
+                            such as libcdsprpc.so for the Hexagon DSP.
   -DiagnosticPackageName <package>  Distinct local debug package with an explicit diagnostic signing identity.
   -SettingsFirst            ARM64 PSC ConsoleHost only. Open Settings before loading SMA.
   -PscPath <path>           Compile the ConsoleHost workspace with PSC and
@@ -8650,7 +8657,8 @@ function New-BinaryAxmlManifest {
         [int] $TargetSdkVersion = 37,
         [int] $CompileSdkVersion = 37,
         [string] $CompileSdkVersionCodename = "17",
-        [string] $NativeLibraryName = 'pwsh-host'
+        [string] $NativeLibraryName = 'pwsh-host',
+        [string] $DeviceLibrary = ''
     )
 
     $attrNames = @(
@@ -8738,6 +8746,7 @@ function New-BinaryAxmlManifest {
     }
     $otherStrings = @($otherStrings | Where-Object { $_ -notin 'mono.MonoRuntimeProvider', $providerAuthority, 'provider' })
     $otherStrings += @('android.app.lib_name', $NativeLibraryName)
+    if ($DeviceLibrary) { $otherStrings += @('uses-native-library', $DeviceLibrary) }
 
     $allStrings = $attrNames + $otherStrings
     $strMap = @{}
@@ -8984,6 +8993,12 @@ function New-BinaryAxmlManifest {
     Write-StartElem 'meta-data' $meta1Attrs 0
     Write-EndElem 'meta-data' 0
 
+    if ($DeviceLibrary) {
+        # API 31 and later: without this element the linker hides the library.
+        # required=false keeps the app installable where it is absent.
+        Write-StartElem 'uses-native-library' @((Attr-String 'name' $DeviceLibrary), (Attr-Bool 'required' $false)) 0
+        Write-EndElem 'uses-native-library' 0
+    }
 
     Write-EndElem 'application' 12
     Write-EndElem 'manifest' 8
@@ -9269,13 +9284,26 @@ function Invoke-Aapt2ManifestCheck {
     finally { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue }
 }
 
+function Assert-DeviceLibrary {
+    param([Parameter(Mandatory)] $Report)
+    $found = @($Report.Elements | Where-Object Name -CEQ 'uses-native-library')
+    if (!$DeviceLibrary) {
+        if ($found.Count) { throw 'The manifest asks for a device library that was not requested.' }
+        return
+    }
+    if ($found.Count -ne 1 -or $found[0].Attributes['name'] -cne $DeviceLibrary -or $found[0].Attributes['required'] -ne 0 -or $found[0].Depth -ne 3) {
+        throw "The manifest does not declare $DeviceLibrary as an optional library of the application."
+    }
+}
+
 function Invoke-ManifestValidation {
     # The inner loop for binary Android XML: production emitters, reader and
     # checks, without the rest of the build. Returns the exit code.
     try {
         [void](Test-AndroidAttributeIds)
-        $native = New-BinaryAxmlManifest -PackageName $script:PackageName -ActivityClassName $script:ActivityClassName -ActivityLabel $script:ApplicationLabel -MinSdkVersion $script:MinimumSdkVersion
+        $native = New-BinaryAxmlManifest -PackageName $script:PackageName -ActivityClassName $script:ActivityClassName -ActivityLabel $script:ApplicationLabel -MinSdkVersion $script:MinimumSdkVersion -DeviceLibrary $DeviceLibrary
         $nativeReport = Test-BinaryAxml -Document $native
+        Assert-DeviceLibrary -Report $nativeReport
         $count = Assert-ManifestAttributeIds -Report $nativeReport
         $controls = Test-ManifestNegativeControls -Document $native
         $adaptive = New-LauncherDrawableAxml -ForegroundResourceId 0x7f010001 -BackgroundResourceId 0x7f020000
@@ -9314,8 +9342,10 @@ function Invoke-ManifestStep {
         -PackageName $script:PackageName `
         -ActivityClassName $script:ActivityClassName `
         -ActivityLabel $script:ApplicationLabel `
-        -MinSdkVersion $script:MinimumSdkVersion
+        -MinSdkVersion $script:MinimumSdkVersion `
+        -DeviceLibrary $DeviceLibrary
     $report = Test-BinaryAxml -Document $manifestBytes
+    Assert-DeviceLibrary -Report $report
     $checkedIds = Assert-ManifestAttributeIds -Report $report
 
     $outputDirectory = Join-Path $OutputDirectory $script:Target.Abi
@@ -9787,7 +9817,7 @@ function Start-PipelineWorker {
     [void]$script:WorkerPowerShell.AddScript({
         param($EventQueue, $ScriptPath, $TargetStep, $Architecture, $DebugRun, $Payload, $Packages,
               $CacheDirectory, $OutputDirectory, $SigningKeyPath, $DeletePackages, $PreviewOnly,
-              $NativeExecutable, $NativeExecutableSha256, $Startup, $PscPath, $SettingsFirst, $SurfacePath, $DiagnosticPackageName, $SideBySide, $Debuggable, $DiagnosticSigningCertificateSha256)
+              $NativeExecutable, $NativeExecutableSha256, $Startup, $PscPath, $SettingsFirst, $SurfacePath, $DeviceLibrary, $DiagnosticPackageName, $SideBySide, $Debuggable, $DiagnosticSigningCertificateSha256)
         Set-StrictMode -Version Latest
         try {
             $arguments = @{
@@ -9801,6 +9831,7 @@ function Start-PipelineWorker {
                 SigningKeyPath  = $SigningKeyPath
                 PscPath         = $PscPath
                 SurfacePath     = $SurfacePath
+                DeviceLibrary   = $DeviceLibrary
                 SideBySide = [bool]$SideBySide
                 Debuggable = [bool]$Debuggable
                 SettingsFirst   = [bool]$SettingsFirst
@@ -9850,6 +9881,7 @@ function Start-PipelineWorker {
         SigningKeyPath  = $SigningKeyPath
         PscPath         = $PscPath
         SurfacePath     = $SurfacePath
+        DeviceLibrary   = $DeviceLibrary
         DiagnosticPackageName = $DiagnosticPackageName
         SideBySide      = $SideBySide
         Debuggable      = $Debuggable

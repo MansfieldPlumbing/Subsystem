@@ -209,6 +209,44 @@ the square frame, maps a single pointer back into logical coordinates and
 cancels capture on a second contact or loss of tab focus. The movable
 controls currently belong to the initial presentation.
 
+### Kokoroku speech demo
+
+scripts/graphics/Kokoroku.ps1 is a Surface that speaks. Build it like Cube, and
+ask Android for the Hexagon DSP library that Kokoroku's generator calls:
+
+```powershell
+./setup.ps1 -Headless -Step 9 -Architecture arm64 -Startup ConsoleHost -PscPath ../PSC/PSC.ps1 `
+    -SurfacePath ./scripts/graphics/Kokoroku.ps1 -DeviceLibrary libcdsprpc.so
+```
+
+`-DeviceLibrary` adds an optional `uses-native-library` element. Phones without
+the library still install the app.
+
+The generator is not in the app. It attaches from the same process through
+`KokorokuLink.Current`, on its own thread:
+
+| Generator calls | Meaning |
+| --- | --- |
+| `Attach(name)`, `Detach()` | Come and go. Without a generator the app says so and starts nothing |
+| `Take(ms)` | Wait for the next request: Id, Text and Silent |
+| `Begin(label,silent)` | Start speech that has no text request, such as speech to speech |
+| `Offer(id,samples,offset,count,ms)` | Hand over 24 kHz mono samples, any number at a time. Returns how many were taken, or -1 once the request was stopped |
+| `OfferPcm16(id,bytes,offset,count,ms)` | The same for 16-bit samples |
+| `Finish(id)`, `Fail(id,message)` | End the request |
+
+`Say(text)`, `Test(text)` and `Stop()` are the app's side and also work from a
+PowerShell tab. scripts/apps/KokorokuLive.ps1 connects Kokoroku's live
+generator session to these calls.
+
+What the figures cover: first sound runs from the request to the first samples
+handed to the audio stream, so the stream's own buffer (up to 4096 frames, 93 ms)
+is not included. Stop runs from the touch to the generator's next call. The
+speed test plays nothing, takes samples as fast as they come, and divides the
+seconds of speech by the time from the request to the last sample.
+
+`tools/Test-KokorokuSurface.ps1 -PscPath ../PSC/PSC.ps1` checks all of this with
+a test tone. It says nothing about the phone or the generator.
+
 The native host sets DF_1_NODELETE and checks its process-local entry
 delegate before initializing CoreCLR. A warm activity receives a fresh
 presenter, JNI references and SurfaceSession around the retained app. The
