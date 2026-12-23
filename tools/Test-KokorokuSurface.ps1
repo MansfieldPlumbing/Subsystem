@@ -185,7 +185,7 @@ Assert-That ($link.Written -eq 240000 -and [Math]::Abs($shown-10/$seconds)/$show
 $live = @{Waiting=[Collections.Generic.Queue[object]]::new();Sound=[Collections.Generic.List[byte[]]]::new();Taken=0;Said=0;LevelMs=0.0;PackMs=0.0;DspWaitMs=0.0;Voice='';Spoken=[Collections.Generic.List[string]]::new();Starts=0;Stops=0;Clears=0;Feed=$null}
 $live.Feed = [pscustomobject]@{Flushed=$true;Next=0} | Add-Member -PassThru ScriptMethod Ready { $false }
 function Start-KokoroLive($Live) { $Live.Starts++ }
-function Add-KokoroLiveText($Live,[string[]] $Text) { $Live.Said++; 
+function Add-KokoroLiveText($Live,[string[]] $Text,[string] $Voice) { $Live.Voice=$Voice; $Live.Said++; 
     $refused = if ($Text[0].Contains('Zanzibar')) { "Cannot say '$($Text[0])' at line 3" }
     foreach ($i in 1..$(if ($Text[0] -ceq 'long') { 500 } else { 5 })) { $Live.Waiting.Enqueue([pscustomobject]@{Text=$Text[0];Error=$refused}) }
 }
@@ -230,7 +230,7 @@ Assert-That (!($pieces -cnotmatch '[.,\d]$') -and ($pieces | Measure-Object Leng
 Assert-That ((Get-KokorokuPiece ('x'*1000) 0).Next -eq 200 -and (Get-KokorokuPiece (('We met Dr. Hale. '*11)+'and Mr. Brown then left the room') 0).Text.EndsWith('Hale.') -and (Get-KokorokuPiece 'One. Two.' 0).Text -ceq 'One. Two.') 'Unbroken or short text was cut wrongly'
 $live.Spoken.Clear(); $script:Turn = 0
 $mixed = ($sentences[0..19] -join ' ')+"`n`nZanzibar is refused.`n`n***`n`nThe end."
-Connect-KokorokuLive -Link $link -Live $live -Name 'Stand-in' -About 'Files 1234' -Voices ([ordered]@{af_heart='Heart';test_b='Second'}) -UseVoice { param($l,$id) $l.Voice=$id } -Until {
+Connect-KokorokuLive -Link $link -Live $live -Name 'Stand-in' -About 'Files 1234' -Voices ([ordered]@{af_heart='Heart';test_b='Second'}) -Until {
     $script:Turn++
     if ($script:Turn -eq 1) { $app.Text = $mixed; $app.Screen = 2; $app.Pointer(0,0,100,90,0); $app.Pointer(1,0,100,90,0); $app.Input(3) }
     return $script:Turn -ge 3
@@ -241,7 +241,7 @@ Assert-That ($link.Skipped -eq 5 -and $link.Failure -eq '') "Skipped $($link.Ski
 'PASS text of any length is spoken in pieces, a refused piece is passed over, and the chosen voice is used'
 
 # Copied results: asked for by a tap, answered by the host, without the text.
-$app.Answer('ready',''); Assert-That ($app.Request() -ceq 'device' -and $app.Request() -ceq '') 'The app did not ask about the device'
+$app.Answer('ready',''); Assert-That ($app.Request() -ceq 'full' -and $app.Request() -ceq 'device' -and $app.Request() -ceq '') 'The app did not ask about the device'
 $app.Answer('device','Phone: Test 1'); [void](Show-Frame 'results')
 function Use-Button([int] $X,[int] $Y) { $app.Pointer(0,0,$X,$Y,0); $app.Pointer(1,0,$X,$Y,0) }
 Use-Button 450 460; Assert-That ($app.Request() -ceq 'conditions') 'Copy did not ask for conditions'
@@ -282,10 +282,32 @@ Assert-That ($app.Lines.Count -gt 1 -and $app.LineEnd($app.Text,0) -eq $app.Line
 Use-Button 400 460; Assert-That ($app.Screen -eq 0 -and $app.Request() -ceq 'hide') 'Done did not close the keyboard'
 "PASS typing, pasting and opening text work; a 1 MB file takes $first ms to lay out once and $next ms a frame after"
 
+# The whole screen of a phone, then the same with the keyboard open. The caret
+# stays in view, the sound goes on, and both ways out are in the title row.
+function Show-Screen([string] $Name,[int] $Width,[int] $Height) {
+    $screen = [int[]]::new($Width*$Height); [void]$app.Frame($screen,$Width,$Height,0.016)
+    if ($ImageDirectory) { $bytes = [byte[]]::new($screen.Length*4); [Buffer]::BlockCopy($screen,0,$bytes,0,$bytes.Length); [IO.File]::WriteAllBytes((Join-Path $ImageDirectory "$Name-${Width}x$Height.bgra"),$bytes) }
+    return ,$screen
+}
+$link.Attach('Test tone'); $app.Text = (($sentences[0..40]) -join ' '); [void]$link.Say('Speaking while the screens change'); $request = $link.Take(0)
+$app.Input(4); [void](Show-Screen 'editor' 512 1080); $rows = $app.TextRows(); $app.FirstLine = 0
+[void](Show-Screen 'keyboard' 512 640); $line = $app.LineOf($app.Caret)
+Assert-That ($rows -eq 36 -and $app.TextRows() -eq 17 -and $line -lt $app.FirstLine+17) 'The caret is hidden behind the keyboard'
+Assert-That ($app.Key(4,0,0) -and $app.Screen -eq 1 -and $app.Key(4,1,0) -and $app.Screen -eq 0 -and !$app.Key(4,0,0)) 'Back did not leave the text, then the app'
+[void]$app.Request(); [void](Show-Screen 'main' 512 1080)
+Use-Button 340 25; Assert-That ($app.Request() -ceq 'settings') 'Settings did not open'
+Use-Button 440 25; Assert-That ($app.Request() -ceq 'workspace') 'Workspace did not open'
+Assert-That ($link.IsWanted($request.Id)) 'Looking at the workspace stopped the speech'
+Use-Button 100 800; Assert-That ($app.Screen -eq 1) 'Tapping the text did not open it'
+$app.Leave(0); [void]$app.Request(); Use-Button 60 968; Assert-That (!$link.Active) 'Stop is not where it is drawn'
+$wide = Show-Screen 'wide' 1138 512; Assert-That ($wide[400*1138+1000] -ne $wide[0]) 'The buttons do not reach across a wide screen'
+[void](Show-Frame 'small')
+'PASS the app fills tall, wide and keyboard-shortened screens, and Settings, Workspace and Back lead out'
+
 # Voices are whatever the generator supplies.
 $link.SetVoices([string[]]@(1..9 | ForEach-Object { "v$_" }),[string[]]@(1..9 | ForEach-Object { "Voice $_" }))
 $app.Input(5); $app.Pointer(0,0,100,300,0); $app.Pointer(2,0,100,40,0); $app.Pointer(1,0,100,40,0); [void](Show-Frame 'voices')
-Use-Button 100 310; Assert-That ($app.Screen -eq 0 -and $link.VoiceIds[$link.Chosen] -ceq 'v9') 'The last voice could not be chosen'
+Use-Button 100 290; Assert-That ($app.Screen -eq 0 -and $link.VoiceIds[$link.Chosen] -ceq 'v9') 'The last voice could not be chosen'
 $link.SetVoices([string[]]@('new','v9'),[string[]]@('New','Voice 9')); Assert-That ($link.Chosen -eq 1) 'The chosen voice was lost'
 'PASS any number of voices can be listed, and the choice survives a new list'
 

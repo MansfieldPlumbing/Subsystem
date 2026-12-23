@@ -214,12 +214,16 @@ controls currently belong to the initial presentation.
 
 After every draw, touch and key the workspace tab calls `Request()` until it
 returns an empty string, at most eight times. The first line is what is wanted
-and the rest is its text. Results come back through `Answer`. The first
-presenter, before Open in tab, does not call either, so an app should wait for
-`ready` before offering any of this.
+and the rest is its text. Results come back through `Answer`. An app
+with this pair skips the first page with Open in tab and starts in its tab, so
+PowerShell starts with it. It should still wait for `ready` before offering any
+of this. Other apps keep the first page and the 512 by 512 surface. Android's
+Back goes to `Key` as code 4 first.
 
 | Request | Answer |
 | --- | --- |
+| `full` | The app gets the whole screen between the system bars, without the tab strip, and shrinks above the keyboard. `Frame` and `Pointer` then use a surface of at least 512 pixels each way, with the shape of the screen, and the size can change between frames. Sound goes on while another tab is in front |
+| `settings`, `workspace` | Subsystem's settings, or the tabs, on the shell used last. The app is one of them |
 | `keyboard`, `hide` | Typed text as `insert`, backspace as `erase`, and a word still being composed as `compose`, which replaces the last one |
 | `paste` | The clipboard as `insert` |
 | `copy` and text | `copied` |
@@ -284,7 +288,9 @@ text is left out, and words of it are removed from error messages. The Hexagon
 version is not read. It follows from the chip name.
 
 A generator offers voices with `-Voices`, an ordered dictionary of ids and
-names, and switches in the `-UseVoice` script when a request asks for another.
+names. By default these are the front end's own `Choices()`, and each piece of
+text is given to Add-KokoroLiveText with `-Voice`. A live session without that
+parameter offers its first voice only.
 
 What the figures cover: first sound runs from the request to the first samples
 handed to the audio stream, so the stream's own buffer (up to 4096 frames, 93 ms)

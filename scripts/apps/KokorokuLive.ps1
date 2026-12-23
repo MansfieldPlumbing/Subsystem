@@ -57,11 +57,11 @@ function Connect-KokorokuLive {
         # What people who report results should name: versions and settings.
         [string] $About='',
         # Voice ids and the names to show, in order. The app offers these.
-        [Collections.IDictionary] $Voices=([ordered]@{af_heart='Heart'}),
-        # Called with the session and an id when a request wants another voice.
-        [scriptblock] $UseVoice)
+        [Collections.IDictionary] $Voices=([ordered]@{af_heart='Heart'}))
     $running = $false
-    $voice = @($Voices.Keys)[0]
+    # Older sessions only have the first voice and cannot be told another.
+    $canChoose = (Get-Command Add-KokoroLiveText).Parameters.ContainsKey('Voice')
+    if (!$canChoose) { $first = @($Voices.Keys)[0]; $Voices = [ordered]@{$first=$Voices[$first]} }
     $request = $null
     $Link.Describe($About)
     $Link.SetVoices([string[]]@($Voices.Keys),[string[]]@($Voices.Values))
@@ -77,11 +77,8 @@ function Connect-KokorokuLive {
                 continue
             }
             if (!$running) { Start-KokoroLive $Live; $running = $true }
-            if ($request.Voice -cne $voice) {
-                if (!$UseVoice) { throw "This generator cannot change to the voice $($request.Voice)" }
-                & $UseVoice $Live $request.Voice
-                $voice = $request.Voice
-            }
+            # The first voice is the session's own and needs no name.
+            $chosen = if ($request.Voice -cne @($Voices.Keys)[0]) { @{Voice=$request.Voice} } else { @{} }
             $text = $request.Text
             $at = $pieces = $skipped = 0
             $before = @{}
@@ -92,7 +89,7 @@ function Connect-KokorokuLive {
                 while ($at -lt $text.Length -and $Live.Waiting.Count -lt 6) {
                     $piece = Get-KokorokuPiece $text $at
                     $at = $piece.Next
-                    if ($piece.Text -match '[\p{L}\p{N}]') { Add-KokoroLiveText $Live $piece.Text; $pieces++ }
+                    if ($piece.Text -match '[\p{L}\p{N}]') { Add-KokoroLiveText $Live $piece.Text @chosen; $pieces++ }
                 }
                 # One piece the front end refuses must not end the session.
                 while ($Live.Waiting.Count -and $Live.Waiting.Peek().Error) {

@@ -4,7 +4,10 @@ Import-Module "$PSScriptRoot/../modules/ConsoleSession.psm1"
 $global:log=[Collections.Generic.List[string]]::new()
 $global:wants=[Collections.Generic.Queue[string]]::new()
 function global:Move-CanvasOrigin {}
-function global:Add-CanvasPixels {}
+function global:Add-CanvasPixels($Canvas,$Buffer,$Pixels,$Side,$Scale,$Height) { $global:shown="$Side x $Height at $Scale" }
+function global:Switch-ConsoleTab($Action) { $global:log.Add("tab $Action") }
+function global:Show-WorkspaceTabs { $global:log.Add('tabs') }
+function global:Write-AndroidLog {}
 function global:Remove-CanvasPixels {}
 function global:Request-WindowDraw { $global:log.Add('draw') }
 function global:Show-WorkspaceKeyboard { $global:log.Add('keyboard') }
@@ -45,6 +48,22 @@ foreach ($i in 1..20) { $global:wants.Enqueue('hide') }
 & $app.Draw $app.State 0 512 512
 if ($global:log.Count -gt 8) { throw 'One draw served requests without end' }
 $global:wants.Clear(); $global:log.Clear()
+# Only an app that asks gets the whole tab. It goes back to a square otherwise.
+if ($global:shown -cne '512 x 512 at 1') { throw "A plain app was drawn $global:shown" }
+foreach ($want in 'full','settings','workspace') { $global:wants.Enqueue($want) }
+& $app.Draw $app.State 0 1440 3040; Assert-Log 'draw|tab 4|tabs'
+& $app.Draw $app.State 0 1440 3040; if ($global:shown -cne '512 x 1080 at 2.8125') { throw "Full screen was drawn $global:shown" }
+& $app.Draw $app.State 0 1440 1900; if ($global:shown -cne '512 x 675 at 2.8125') { throw "Above a keyboard it was drawn $global:shown" }
+& $app.Draw $app.State 0 3040 400; if ($global:shown -cne '2048 x 512 at 0.78125' -or $app.State.Left -ne 720) { throw "A long strip was drawn $global:shown at $($app.State.Left)" }
+# Behind another tab the sound goes on until the app says it has finished.
+$global:reads=0; $global:left=40; $global:closed=0
+function global:New-AudioOutput { $o=[pscustomobject]@{Rate=44100;Channels=2;Format=1}; $o | Add-Member ScriptMethod Write { param($b,$at,$n) $n } ; $o | Add-Member ScriptMethod Dispose { $global:closed++ }; foreach ($n in 'FramesWritten','FramesRead','XRunCount') { $o | Add-Member ScriptMethod $n { 0 } }; $o }
+$session.ReadAudioPcm16=[Func[int16[],int,int]] { param($pcm,$max) $global:reads++; 100 }
+$session.Frame=[Func[int[],int,int,double,bool]] { param($pixels,$w,$h,$seconds) return $global:reads -lt $global:left }
+& $app.Draw $app.State 0 1440 3040
+$turns=0; while (Update-BackgroundSurface $app.State) { if (++$turns -gt 100) { throw 'Background sound never ended' } }
+if ($global:reads -lt 40 -or $global:reads -gt 56 -or $global:closed -ne 1) { throw "Background sound: $global:reads reads, $global:closed closed" }
+$session.ReadAudioPcm16=$null; $global:log.Clear()
 # Keys the app leaves alone arrive as text, once, and never for shortcuts.
 $key={ param($code,$action,$unicode,$meta) & $app.Input $app.State ([pscustomobject]@{Type='key';KeyCode=$code;Action=$action;Unicode=$unicode;MetaState=$meta}) }
 $results=@((& $key 29 0 97 0),(& $key 29 1 97 0),(& $key 66 0 10 0),(& $key 29 0 97 0x1000),(& $key 0 0 0x1F600 0))

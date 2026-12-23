@@ -13,7 +13,7 @@
 #   generator-tail/system/ Kokoroku.ps1, Kokoroku.dll
 param([string] $Root,[string] $Composition='Preferred',[ValidateRange(1,8)][int] $Workers=3,
     [string] $Name='Live generator',$Link,
-    [Collections.IDictionary] $Voices=([ordered]@{af_heart='Heart'}),[scriptblock] $UseVoice,
+    [Collections.IDictionary] $Voices,
     [scriptblock] $Until={ $false })
 $ErrorActionPreference = 'Stop'
 if (!$Root) {
@@ -104,10 +104,16 @@ try {
         InputType=[Reflection.Assembly]::LoadFile($paths.Input).GetType('KokoroLiveInput',$true)
         System=$paths.System; Composition=$Composition; Workers=$Workers; State=$state
     }
+    # The voices this front end says it can speak. Before it had a list, Heart.
+    if (!$Voices) {
+        $Voices = [ordered]@{}
+        if ($live.Kokoroku.PSObject.Methods['Choices']) { foreach ($choice in $live.Kokoroku.Choices()) { $Voices[$choice.Name] = $choice.Label } }
+        if (!$Voices.Count) { $Voices['af_heart'] = 'Heart' }
+    }
     # Which build this is, for copied results.
     $versions = foreach ($part in 'Library','Weights','System','Session') { "$($part.ToLowerInvariant()) $([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($paths[$part]))).Substring(0,12))" }
     $about = "Generator files (SHA-256): $($versions -join ', ')`nFront end: $Composition, $Workers workers"
-    Connect-KokorokuLive -Link $Link -Live $live -Name $Name -Until $Until -About $about -Voices $Voices -UseVoice $UseVoice
+    Connect-KokorokuLive -Link $Link -Live $live -Name $Name -Until $Until -About $about -Voices $Voices
 }
 finally {
     $ended = $true

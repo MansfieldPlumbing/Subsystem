@@ -113,6 +113,22 @@ try {
         if ($controller::Current -or $trace.Contains('launch') -ne $openConsole -or
             @($trace | Where-Object { $_ -eq 'release' }).Count -ne 1) { throw "Ownership failed $trace" }
     }
+    # An app that asks its tab for things opens there, with no dialog first.
+    foreach ($asks in $true,$false) {
+        $trace.Clear(); $marshal::WriteIntPtr($table,40,[IntPtr]22)
+        $next=[Activator]::CreateInstance($controller)
+        foreach ($field in $controller.GetFields()) {
+            if (!$field.IsStatic -and [Delegate].IsAssignableFrom($field.FieldType)) { $field.SetValue($next,$field.GetValue($panel)) }
+        }
+        $next.App=[Activator]::CreateInstance($assembly.GetType('SurfaceSession',$true))
+        $next.App.Labels=[Func[string[]]] { throw 'First page drawn' }
+        if ($asks) { $next.App.Request=[Func[string]] { '' }; $next.App.Answer=[Action[string,string]] {} }
+        $workspace.SelectSurface=$false
+        $page=$false
+        try { $next.Begin($activity,$workspace) } catch { $page="$_" -match 'First page drawn' }
+        if ($asks -eq $page -or $asks -ne $trace.Contains('launch') -or $asks -ne $workspace.SelectSurface -or
+            ($asks -and ($trace.Contains('push') -or $controller::Current -or $workspace.Surface -ne $next.App))) { throw "Direct start, asks=$asks page=$page $trace" }
+    }
     'PASS compiled Settings first, preference reload, stale peer, surface lifetime, close and shared console activation'
 }
 finally {

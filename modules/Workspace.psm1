@@ -282,6 +282,8 @@ class ConsoleTabs : TabStrip {
     [float] $ContentTop
     [float] $BarHeight
     [float] $MenuWidth
+    # True while the active tab is an app that fills the screen itself.
+    [bool] $Bare
 
     # The same edges drive painting and release. Translate through the existing
     # terminal key operation so application cursor mode is respected.
@@ -321,6 +323,10 @@ class ConsoleTabs : TabStrip {
         $this.ContentWidth = [float]$w
         $this.ContentHeight = [float]$h - $this.BarHeight
         $this.Arrange($this.ContentWidth - $this.MenuWidth, $this.BarHeight)
+        if ($this.Bare) {
+            $this.ContentTop = [float]$Top
+            $this.ContentHeight = [float]$h
+        }
         return $true
     }
 
@@ -498,6 +504,15 @@ class SurfaceSession {
         $this.Running = $true
     }
 
+    # For an app that asked for the whole tab. Its state and clock go on.
+    [void] Resize([int] $W,[int] $H) {
+        if ($W -eq $this.Width -and $H -eq $this.Height) { return }
+        if ($W -le 0 -or $H -le 0 -or $W -gt 2048 -or $H -gt 2048) { throw 'Invalid surface' }
+        $this.Width = $W
+        $this.Height = $H
+        $this.Pixels = [int[]]::new($W*$H)
+    }
+
     [bool] Draw([long] $Now) {
         if (!$this.Running -or $null -eq $this.Pixels) { return $false }
         $seconds = 0.0
@@ -568,12 +583,30 @@ class AndroidSettings {
         $this.Peer = [Runtime.InteropServices.Marshal]::ReadIntPtr($NativeActivity,24)
         $this.Workspace = [ConsoleTabs]$Initial
         [AndroidSettings]::Current = $this
+        # An app that asks its tab for things opens there at once. This page
+        # has no sound and cannot answer it.
+        if ($null -ne $this.App -and $null -ne $this.App.Request -and $null -ne $this.App.Answer) {
+            $this.OpenConsole($true)
+            return
+        }
         if ($this.PushLocalFrame.Invoke($this.Env,320) -lt 0) { $this.Check('PushLocalFrame'); throw 'Local frame unavailable' }
         try {
             if ($null -ne $this.App) { $this.PresentApp() }
             else { $this.Show() }
         }
         finally { [void]$this.PopLocalFrame.Invoke($this.Env,[IntPtr]::Zero) }
+    }
+
+    # Hands the activity and the app to the console.
+    [void] OpenConsole([bool] $SelectApp) {
+        $this.Workspace.SelectSurface = $SelectApp
+        $this.Report('WORKSPACE requested PowerShell')
+        $this.Workspace.Surface = $this.App
+        $this.Dismiss()
+        $table = [Runtime.InteropServices.Marshal]::ReadIntPtr($this.Activity)
+        [Runtime.InteropServices.Marshal]::WriteIntPtr($table,40,[IntPtr]::Zero)
+        try { [void]$this.Launch.Invoke($this.Activity,$this.Workspace) }
+        finally { [AndroidSettings]::Current = $null }
     }
 
     static [void] Event([IntPtr] $Owner,[IntPtr] $Value,[int] $Slot) {
@@ -628,14 +661,7 @@ class AndroidSettings {
             }
             elseif ($command -eq 8 -or $command -eq 26 -or $command -eq 27) {
                 $panel.Workspace.Settings.FullPage = $command -eq 27
-                $panel.Workspace.SelectSurface = $command -eq 26
-                $panel.Report('WORKSPACE requested PowerShell')
-                $panel.Workspace.Surface = $panel.App
-                $panel.Dismiss()
-                $table = [Runtime.InteropServices.Marshal]::ReadIntPtr($panel.Activity)
-                [Runtime.InteropServices.Marshal]::WriteIntPtr($table,40,[IntPtr]::Zero)
-                try { [void]$panel.Launch.Invoke($panel.Activity,$panel.Workspace) }
-                finally { [AndroidSettings]::Current = $null }
+                $panel.OpenConsole($command -eq 26)
             }
             elseif ($command -eq 9) {
                 $panel.Dismiss()

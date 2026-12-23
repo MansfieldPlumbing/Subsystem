@@ -84,8 +84,8 @@ class KokorokuLink {
         $this.VoiceNames = [string[]]@('Heart')
         $this.Results = [Collections.Generic.List[string]]::new()
         $this.Ring = [float[]]::new(12*24000)
-        $this.Lows = [float[]]::new(1024)
-        $this.Highs = [float[]]::new(1024)
+        $this.Lows = [float[]]::new(2048)
+        $this.Highs = [float[]]::new(2048)
     }
 
     static [double] Milliseconds([long] $From,[long] $To) {
@@ -680,6 +680,12 @@ class Surface {
     [string] $Text
     # 0 the main screen, 1 the text, 2 the voices.
     [int] $Screen
+    # The surface, at least 512 each way. Head is the height of the title row,
+    # which is there once the app has the whole screen. Drop is how far the
+    # buttons sit below their place on a 512 surface.
+    [int] $Wide
+    [int] $Head
+    [int] $Drop
     [int] $Pressed
     [double] $Unheard
     [string] $Notice
@@ -717,6 +723,7 @@ class Surface {
         $this.Device = ''
         $this.Conditions = ''
         $this.Preedit = ''
+        $this.Wide = 512
         $this.Samples = [string[]]@(
             'Hello. This voice is being made on this phone, right now, with nothing sent to the cloud.',
             'Yes, of course.',
@@ -772,6 +779,8 @@ class Surface {
     [void] Answer([string] $Kind,[string] $Value) {
         if ($Kind -ceq 'ready') {
             $this.Hosted = $true
+            $this.Head = 52
+            $this.Wants.Enqueue('full')
             $this.Wants.Enqueue('device')
         }
         elseif ($Kind -ceq 'device') { $this.Device = $Value }
@@ -868,15 +877,32 @@ class Surface {
     }
 
     [int] Hit([double] $X,[double] $Y) {
-        if ($X -lt 20.0 -or $X -ge 492.0) { return 0 }
+        # Settings and Workspace, in the title row.
+        if ($Y -lt $this.Head) {
+            if ($X -ge $this.Wide-124.0) { return 12 }
+            if ($X -ge $this.Wide-224.0) { return 11 }
+            return 0
+        }
+        [double] $row = $this.Wide-40.0
+        if ($X -lt 20.0 -or $X -ge 20.0+$row) { return 0 }
+        # The text on the main screen opens the text screen.
+        if ($this.Screen -eq 0 -and $Y -ge $this.ParagraphTop()-6.0 -and $Y -lt 364.0+$this.Drop) { return 3 }
         [int] $top = $this.Row(0)
         [int] $bottom = $this.Row(1)
-        if ($Y -ge 372.0 -and $Y -lt 428.0 -and $top -gt 0) { return 1+[Math]::Min($top-1,[int][Math]::Floor(($X-20.0)*$top/472.0)) }
-        if ($Y -ge 436.0 -and $Y -lt 492.0) { return 1+$top+[Math]::Min($bottom-1,[int][Math]::Floor(($X-20.0)*$bottom/472.0)) }
+        if ($Y -ge 372.0+$this.Drop -and $Y -lt 428.0+$this.Drop -and $top -gt 0) { return 1+[Math]::Min($top-1,[int][Math]::Floor(($X-20.0)*$top/$row)) }
+        if ($Y -ge 436.0+$this.Drop -and $Y -lt 492.0+$this.Drop) { return 1+$top+[Math]::Min($bottom-1,[int][Math]::Floor(($X-20.0)*$bottom/$row)) }
         return 0
     }
 
+    [int] TextRows() { return [int][Math]::Floor((322.0+$this.Drop-$this.Head)/23.0) }
+    [int] VoiceRows() { return [int][Math]::Floor((322.0+$this.Drop-$this.Head)/52.0) }
+    [int] ParagraphRows() { return [Math]::Max(2,3+[int][Math]::Floor(($this.Drop-$this.Head)*0.25/23.0)) }
+    [int] ParagraphTop() { return 365+$this.Drop-23*$this.ParagraphRows() }
+
     [void] Press([int] $Button) {
+        # Speech goes on behind the tabs. Coming back shows the same screen.
+        if ($Button -eq 11) { $this.Wants.Enqueue('settings'); return }
+        if ($Button -eq 12) { $this.Wants.Enqueue('workspace'); return }
         if ($this.Screen -eq 0) {
             if ($Button -eq 1) { $this.Input(1) }
             else { $this.Input($Button+1) }
@@ -922,7 +948,7 @@ class Surface {
                 $this.Link.Stop()
                 $this.Pressed = 0
             }
-            elseif ($this.Screen -gt 0 -and $Y -lt 346.0) {
+            elseif ($this.Screen -gt 0 -and $Y -ge $this.Head -and $Y -lt 346.0+$this.Drop) {
                 $this.TouchY = [Math]::Max(1.0,$Y)
                 $this.TouchFirst = $this.FirstLine
                 if ($this.Screen -eq 2) { $this.TouchFirst = $this.FirstVoice }
@@ -935,8 +961,8 @@ class Surface {
             if ([Math]::Abs($moved) -gt 12.0) { $this.Dragging = $true }
             if ($this.Dragging) {
                 [int] $to = $this.TouchFirst+[int][Math]::Round($moved/$step)
-                if ($this.Screen -eq 2) { $this.FirstVoice = [Math]::Clamp($to,0,[Math]::Max(0,$this.Link.VoiceIds.Length-6)) }
-                else { $this.FirstLine = [Math]::Clamp($to,0,[Math]::Max(0,$this.Lines.Count-14)) }
+                if ($this.Screen -eq 2) { $this.FirstVoice = [Math]::Clamp($to,0,[Math]::Max(0,$this.Link.VoiceIds.Length-$this.VoiceRows())) }
+                else { $this.FirstLine = [Math]::Clamp($to,0,[Math]::Max(0,$this.Lines.Count-$this.TextRows())) }
             }
             if ($Phase -eq 1) {
                 $this.TouchY = 0.0
@@ -953,8 +979,8 @@ class Surface {
 
     [void] Tap([double] $X,[double] $Y) {
         if ($this.Screen -eq 2) {
-            [int] $row = $this.FirstVoice+[int][Math]::Floor(($Y-20.0)/52.0)
-            if ($Y -ge 20.0 -and $Y -lt 332.0 -and $row -lt $this.Link.VoiceIds.Length) {
+            [int] $row = $this.FirstVoice+[int][Math]::Floor(($Y-20.0-$this.Head)/52.0)
+            if ($Y -ge 20.0+$this.Head -and $row -lt $this.FirstVoice+$this.VoiceRows() -and $row -lt $this.Link.VoiceIds.Length) {
                 $this.Link.Chosen = $row
                 $this.Leave(0)
             }
@@ -962,7 +988,7 @@ class Surface {
         }
         if ($this.Preedit.Length -eq 0) {
             $this.Layout()
-            [int] $line = [Math]::Clamp($this.FirstLine+[int][Math]::Floor(($Y-18.0)/23.0),0,$this.Lines.Count-1)
+            [int] $line = [Math]::Clamp($this.FirstLine+[int][Math]::Floor(($Y-18.0-$this.Head)/23.0),0,$this.Lines.Count-1)
             [int] $at = $this.Lines[$line]
             [int] $end = $this.LineEnd($this.Text,$line)
             [double] $pen = 28.0
@@ -983,6 +1009,12 @@ class Surface {
     # Space or Enter speaks and stops, S tests speed, T opens the text, V the
     # voices and C copies the results. Keys it leaves alone arrive as text.
     [bool] Key([int] $Code,[int] $Action,[int] $Meta) {
+        # Android's Back leaves the text and the voices, then the app.
+        if ($Code -eq 4) {
+            if ($this.Screen -eq 0) { return $false }
+            if ($Action -eq 1) { $this.Leave(0) }
+            return $true
+        }
         if ($this.Screen -eq 1) { return $this.EditKey($Code,$Action,$Meta) }
         if ($Code -eq 111 -and $this.Screen -ne 0) {
             if ($Action -eq 0) { $this.Leave(0) }
@@ -1100,14 +1132,14 @@ class Surface {
     [void] Layout() {
         if (!$this.Changed) { return }
         $this.Changed = $false
-        $this.Wrap($this.Shown(),228.0)
+        $this.Wrap($this.Shown(),($this.Wide-56)*0.5)
         $this.Show()
     }
 
     # Scrolls to the caret.
     [void] Show() {
         [int] $line = $this.LineOf($this.Caret+$this.Preedit.Length)
-        $this.FirstLine = [Math]::Clamp($this.FirstLine,[Math]::Max(0,$line-13),$line)
+        $this.FirstLine = [Math]::Clamp($this.FirstLine,[Math]::Max(0,$line+1-$this.TextRows()),$line)
     }
 
     [int] ReadAudioPcm16([short[]] $Samples,[int] $MaxFrames) {
@@ -1143,6 +1175,7 @@ class Surface {
     # quiet speech visible, so heights compare loudness only roughly.
     [void] Wave([float[]] $Low,[float[]] $High,[double] $Middle,[double] $Reach) {
         [int] $count = $Low.Length
+        [int] $left = $this.Ink.Width-24-$count
         for ([int] $i=0;$i -lt $count;$i++) {
             [double] $top = $Middle-0.7-[Math]::Sqrt([Math]::Min(1.0,[double]$High[$i]))*$Reach
             [double] $bottom = $Middle+0.7+[Math]::Sqrt([Math]::Min(1.0,-[double]$Low[$i]))*$Reach
@@ -1151,7 +1184,7 @@ class Surface {
             [int] $last = [int][Math]::Ceiling($bottom)
             for ([int] $y=[int][Math]::Floor($top);$y -lt $last;$y++) {
                 [double] $cover = [Math]::Min($bottom,$y+1.0)-[Math]::Max($top,[double]$y)
-                $this.Ink.Blend($y*$this.Ink.Width+24+$i,[Surface]::Accent,$cover*$light)
+                $this.Ink.Blend($y*$this.Ink.Width+$left+$i,[Surface]::Accent,$cover*$light)
             }
         }
     }
@@ -1163,15 +1196,16 @@ class Surface {
     # The first lines of a text of any length.
     [void] Paragraph([string] $Value,[int] $Top,[int] $Rows) {
         [string] $start = $Value
-        if ($start.Length -gt 400) { $start = $start.Substring(0,400) }
+        [int] $most = $Rows*[int]($this.Wide/3)
+        if ($start.Length -gt $most) { $start = $start.Substring(0,$most) }
         $start = $start.Replace([char]10,[char]32)
         [Collections.Generic.List[int]] $kept = $this.Lines
         $this.Lines = [Collections.Generic.List[int]]::new()
-        $this.Wrap($start,228.0)
+        $this.Wrap($start,($this.Wide-56)*0.5)
         for ([int] $row=0;$row -lt [Math]::Min($Rows,$this.Lines.Count);$row++) {
             [string] $line = $start.Substring($this.Lines[$row],$this.LineEnd($start,$row)-$this.Lines[$row])
             if ($row -eq $Rows-1 -and $this.Lines.Count -gt $Rows) {
-                while ($line.Length -gt 0 -and $this.Ink.Measure($line+'...',2.0) -gt 460.0) { $line = $line.Substring(0,$line.Length-1) }
+                while ($line.Length -gt 0 -and $this.Ink.Measure($line+'...',2.0) -gt $this.Wide-52.0) { $line = $line.Substring(0,$line.Length-1) }
                 $line += '...'
             }
             $this.Ink.Text($line,24.0,$Top+$row*23.0,2.0,0.85,[Surface]::Paper)
@@ -1191,19 +1225,19 @@ class Surface {
         for ([int] $which=0;$which -lt 2;$which++) {
             [int] $count = $this.Row($which)
             for ([int] $i=0;$i -lt $count;$i++) {
-                [int] $left = 20+[int][Math]::Round($i*472.0/$count)
-                [int] $right = 18+[int][Math]::Round(($i+1)*472.0/$count)
+                [int] $left = 20+[int][Math]::Round($i*($this.Wide-40.0)/$count)
+                [int] $right = 18+[int][Math]::Round(($i+1)*($this.Wide-40.0)/$count)
                 [int] $fill = [Surface]::Panel
                 if ($this.Screen -eq 0 -and $index -eq 0) { $fill = [Surface]::Accent }
                 [int] $color = [Surface]::Paper
                 if ($fill -eq [Surface]::Accent) { $color = [Surface]::Night }
                 if ($this.Screen -eq 0 -and $index -lt 2 -and !$CanSpeak) { $fill = [Surface]::Panel; $color = [Surface]::Faint }
                 if ($this.Pressed -eq $index+1) { $fill = [Surface]::Faint; $color = [Surface]::Paper }
-                $this.Ink.Box($left,372+64*$which,$right-$left,56,$fill)
+                $this.Ink.Box($left,372+$this.Drop+64*$which,$right-$left,56,$fill)
                 [string] $name = $Names[$index]
                 [double] $unit = 2.2
                 while ($name.Length -gt 1 -and $this.Ink.Measure($name,$unit) -gt $right-$left-14.0) { $name = $name.Substring(0,$name.Length-1) }
-                $this.Ink.Centered($name,($left+$right)*0.5,393.0+64*$which,$unit,1.0,$color)
+                $this.Ink.Centered($name,($left+$right)*0.5,393.0+$this.Drop+64*$which,$unit,1.0,$color)
                 $index++
             }
         }
@@ -1212,14 +1246,14 @@ class Surface {
     [void] DrawText() {
         $this.Layout()
         [string] $value = $this.Shown()
-        $this.Ink.Box(20,12,472,330,[Surface]::Panel)
+        $this.Ink.Box(20,12+$this.Head,$this.Wide-40,330+$this.Drop-$this.Head,[Surface]::Panel)
         [int] $at = $this.Caret+$this.Preedit.Length
         [int] $line = $this.LineOf($at)
-        for ([int] $row=0;$row -lt 14 -and $this.FirstLine+$row -lt $this.Lines.Count;$row++) {
+        for ([int] $row=0;$row -lt $this.TextRows() -and $this.FirstLine+$row -lt $this.Lines.Count;$row++) {
             [int] $index = $this.FirstLine+$row
             [int] $from = $this.Lines[$index]
             [int] $end = $this.LineEnd($value,$index)
-            [double] $y = 22.0+23.0*$row
+            [double] $y = 22.0+$this.Head+23.0*$row
             if ($end -gt $from) { $this.Ink.Text($value.Substring($from,$end-$from),28.0,$y,2.0,0.85,[Surface]::Paper) }
             if ($index -eq $line) {
                 [double] $x = 27.0
@@ -1230,30 +1264,35 @@ class Surface {
                 $this.Ink.Line($x,$y-3.0,$x,$y+15.0,1.0,[Surface]::Accent)
             }
         }
-        if ($value.Length -eq 0) { $this.Ink.Text('Tap here to type, or use the buttons',36.0,22.0,2.0,0.85,[Surface]::Faint) }
+        if ($value.Length -eq 0) { $this.Ink.Text('Tap here to type, or use the buttons',36.0,22.0+$this.Head,2.0,0.85,[Surface]::Faint) }
         [string] $status = $this.Text.Length.ToString([Globalization.CultureInfo]::InvariantCulture)+' characters'
         [int] $color = [Surface]::Faint
         if ($this.Notice.Length -gt 0) { $status = $this.Notice; $color = [Surface]::Accent }
-        $this.Ink.Text($status,24.0,351.0,1.7,0.8,$color)
+        $this.Ink.Text($status,24.0,351.0+$this.Drop,1.7,0.8,$color)
         $this.Buttons([string[]]@('Paste','Open .txt','Clear','Sample text','Done'),$true)
     }
 
     [void] DrawVoices() {
         [string[]] $names = $this.Link.VoiceNames
-        for ([int] $row=0;$row -lt 6 -and $this.FirstVoice+$row -lt $names.Length;$row++) {
+        for ([int] $row=0;$row -lt $this.VoiceRows() -and $this.FirstVoice+$row -lt $names.Length;$row++) {
             [int] $index = $this.FirstVoice+$row
             [int] $color = [Surface]::Paper
             [int] $fill = [Surface]::Panel
             if ($index -eq $this.Link.Chosen) { $fill = [Surface]::Accent; $color = [Surface]::Night }
-            $this.Ink.Box(20,20+52*$row,472,48,$fill)
-            $this.Ink.Text($names[$index],36.0,37.0+52*$row,2.4,1.1,$color)
+            $this.Ink.Box(20,20+$this.Head+52*$row,$this.Wide-40,48,$fill)
+            $this.Ink.Text($names[$index],36.0,37.0+$this.Head+52*$row,2.4,1.1,$color)
         }
-        if ($names.Length -gt 6) { $this.Ink.Text('Drag the list for more voices',24.0,342.0,2.0,0.85,[Surface]::Faint) }
+        if ($names.Length -gt $this.VoiceRows()) { $this.Ink.Text('Drag the list for more voices',24.0,346.0+$this.Drop,2.0,0.85,[Surface]::Faint) }
         $this.Buttons([string[]]@('Done'),$true)
     }
 
     [bool] Frame([int[]] $Pixels,[int] $Width,[int] $Height,[double] $Seconds) {
-        if ($Width -ne 512 -or $Height -ne 512) { throw [ArgumentException]::new('Kokoroku draws a 512 by 512 surface') }
+        if ($Width -lt 512 -or $Height -lt 512 -or $Width -gt 2048 -or $Height -gt 2048) { throw [ArgumentException]::new('Kokoroku needs 512 to 2048 pixels each way') }
+        # A new width wraps the text again, and the keyboard changes how much of
+        # it fits, so the caret is brought back into view.
+        if ($Width -ne $this.Wide -or $Height -ne 512+$this.Drop) { $this.Changed = $true }
+        $this.Wide = $Width
+        $this.Drop = $Height-512
         [string] $big = ''
         [string] $caption = 'Ready'
         [string] $detail = ''
@@ -1263,8 +1302,8 @@ class Surface {
         [int] $color = [Surface]::Paper
         [bool] $running = $false
         [bool] $testing = $false
-        [float[]] $low = [float[]]::new(464)
-        [float[]] $high = [float[]]::new(464)
+        [float[]] $low = [float[]]::new($Width-48)
+        [float[]] $high = [float[]]::new($Width-48)
         [Threading.Monitor]::Enter($this.Link.Gate)
         try {
             # Leave the processor to the generator during a speed test.
@@ -1339,22 +1378,34 @@ class Surface {
         $this.Ink.Pixels = $Pixels
         $this.Ink.Width = $Width
         $this.Ink.Height = $Height
-        # The host already shows the app's name above the surface.
+        # On a small surface the host shows the app's name above it.
+        if ($this.Head -gt 0) {
+            $this.Ink.Text('Kokoroku',24.0,20.0,2.6,1.3,[Surface]::Paper)
+            for ([int] $i=0;$i -lt 2;$i++) {
+                [int] $shade = [Surface]::Faint
+                if ($this.Pressed -eq 11+$i) { $shade = [Surface]::Paper }
+                if ($i -eq 0) { $this.Ink.Centered('Settings',$Width-172.0,23.0,1.8,0.85,$shade) }
+                else { $this.Ink.Centered('Workspace',$Width-70.0,23.0,1.8,0.85,$shade) }
+            }
+        }
         if ($this.Screen -eq 1) { $this.DrawText(); return $running }
         if ($this.Screen -eq 2) { $this.DrawVoices(); return $running }
         if ($source.Length -gt 0) {
             [double] $room = $this.Ink.Measure($source,2.0)
-            $this.Ink.Text($source,488.0-$room,14.0,2.0,0.85,[Surface]::Faint)
+            $this.Ink.Text($source,$Width-24.0-$room,14.0+$this.Head,2.0,0.85,[Surface]::Faint)
         }
-        if ($big.Length -gt 0) { $this.Ink.Centered($big,256.0,40.0,12.0,5.0,[Surface]::Accent) }
+        if ($big.Length -gt 0) { $this.Ink.Centered($big,$Width*0.5,40.0+$this.Head,12.0,5.0,[Surface]::Accent) }
         if ($this.Notice.Length -gt 0) { $detail = $this.Notice }
-        while ($detail.Length -gt 1 -and $this.Ink.Measure($detail,2.0) -gt 472.0) { $detail = $detail.Substring(0,$detail.Length-1) }
-        [double] $line = 132.0
-        if ($big.Length -eq 0) { $line = 80.0 }
-        $this.Ink.Centered($caption,256.0,$line,2.4,1.1,$color)
-        if ($detail.Length -gt 0) { $this.Ink.Centered($detail,256.0,$line+25.0,2.0,0.85,[Surface]::Faint) }
-        $this.Wave($low,$high,230.0,48.0)
-        $this.Paragraph($words,296,3)
+        while ($detail.Length -gt 1 -and $this.Ink.Measure($detail,2.0) -gt $Width-40.0) { $detail = $detail.Substring(0,$detail.Length-1) }
+        [double] $line = 132.0+$this.Head
+        if ($big.Length -eq 0) { $line = 80.0+$this.Head }
+        $this.Ink.Centered($caption,$Width*0.5,$line,2.4,1.1,$color)
+        if ($detail.Length -gt 0) { $this.Ink.Centered($detail,$Width*0.5,$line+25.0,2.0,0.85,[Surface]::Faint) }
+        # The waveform takes what is left between the figures and the text.
+        [double] $from = 178.0+$this.Head
+        [double] $until = $this.ParagraphTop()-14.0
+        $this.Wave($low,$high,($from+$until)*0.5,($until-$from)*0.5-4.0)
+        $this.Paragraph($words,$this.ParagraphTop(),$this.ParagraphRows())
         [string[]] $names = [string[]]@('Speak','Speed test','Text',('Voice: '+$voice),'Copy results')
         if ($running) { $names[0] = 'Stop' }
         $this.Buttons($names,($source.Length -gt 0))

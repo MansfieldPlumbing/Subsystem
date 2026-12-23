@@ -40,6 +40,51 @@ function Close-SurfaceAudio($State) {
         } finally { $output.Dispose() }
     }
 }
+# Moves one batch of the app's sound to the speaker, or closes the stream when
+# the app has nothing going on.
+function Update-SurfaceAudio($State) {
+    if ($state.Session.ReadAudioPcm16 -and !$state.AudioFailed) {
+        try {
+            if (!$state.Animating) {
+                Close-SurfaceAudio $state
+            } else {
+                if (!$state.Audio) {
+                    if (!$state.AudioSamples) { $state.AudioSamples=[int16[]]::new(4096) }
+                    $state.Audio=New-AudioOutput -Channels 2 -Format Pcm16 -SampleRate 44100 -CapacityFrames 4096 -Usage 14
+                    if ($state.Audio.Rate -ne 44100) { throw 'Surface requires 44100 Hz output.' }
+                    Write-AndroidLog ("SURFACE audio negotiated rate={0} channels={1} format={2}" -f $state.Audio.Rate,$state.Audio.Channels,$state.Audio.Format)
+                }
+                # Preserve the unwritten part of each interleaved frame batch.
+                if ($state.AudioOffset -eq $state.AudioFrames) {
+                    $state.AudioOffset=0
+                    $state.AudioFrames=$state.Session.ReadAudioPcm16.Invoke($state.AudioSamples,2048)
+                    if ($state.AudioFrames -lt 0 -or $state.AudioFrames -gt 2048) { throw 'Surface returned an invalid audio frame count.' }
+                }
+                if ($state.AudioFrames -gt $state.AudioOffset) {
+                    $remaining=$state.AudioFrames-$state.AudioOffset
+                    $written=$state.Audio.Write($state.AudioSamples,$state.AudioOffset,$remaining)
+                    if ($written -lt 0 -or $written -gt $remaining) { throw "AAudio write returned $written" }
+                    $state.AudioOffset+=$written
+                }
+            }
+        } catch {
+            $reason=$_.Exception.Message
+            $state.AudioFailed=$true
+            try { Close-SurfaceAudio $state } catch { Write-AndroidLog 'Surface audio disposal failed' }
+            Write-AndroidLog ('Surface audio unavailable: '+$reason)
+        }
+    }
+}
+# Keeps the sound going while another tab is in front. Returns false once the
+# app has finished. The app is asked for a frame now and then, because that is
+# how it says so. Nobody sees that frame.
+function Update-BackgroundSurface($State) {
+    $State.Ticks++
+    if ($State.Ticks % 16 -eq 0) { $State.Animating=$State.Session.Draw([Diagnostics.Stopwatch]::GetTimestamp()) }
+    Update-SurfaceAudio $State
+    return $State.Animating
+}
+
 # Does what a packaged app asks of its tab. An app asks by itself, so only small
 # reversible things are here: nothing is sent, and reading the clipboard or a
 # document follows the user's own tap on the app.
@@ -53,6 +98,9 @@ function Invoke-SurfaceRequest($State) {
         $kind,$text=$want.Split("`n",2)
         try {
             switch -CaseSensitive ($kind) {
+                'full' { $State.Full=$true; Request-WindowDraw }
+                'settings' { Switch-ConsoleTab 4 }
+                'workspace' { Show-WorkspaceTabs }
                 'keyboard' { Show-WorkspaceKeyboard }
                 'hide' { Hide-WorkspaceKeyboard }
                 'paste' { $app.Answer.Invoke('insert',(Get-AndroidClipboard)) }
@@ -84,7 +132,7 @@ function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
     $view.Caption=$session.Labels.Invoke()[0]
     $view.App=@{
         Surface=$session
-        State=@{Session=$session;Buffer=@{};Scale=0.0;Animating=$false;Down=$false;Audio=$null;AudioSamples=$null;AudioOffset=0;AudioFrames=0;AudioFailed=$false}
+        State=@{Session=$session;Buffer=@{};Scale=0.0;Full=$false;Background=$false;Ticks=0;Animating=$false;Down=$false;Audio=$null;AudioSamples=$null;AudioOffset=0;AudioFrames=0;AudioFailed=$false}
         StopAudio={
             param($state)
             Close-SurfaceAudio $state
@@ -92,43 +140,18 @@ function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
         Draw={
             param($state,$canvas,$width,$height)
             $side=[Math]::Min([double]$width,[double]$height)
-            $state.Scale=$side/$state.Session.Width
-            $state.Left=($width-$side)*0.5
-            $state.Top=($height-$side)*0.5
-            $state.Animating=$state.Session.Draw([Diagnostics.Stopwatch]::GetTimestamp())
-            if ($state.Session.ReadAudioPcm16 -and !$state.AudioFailed) {
-                try {
-                    if (!$state.Animating) {
-                        Close-SurfaceAudio $state
-                    } else {
-                        if (!$state.Audio) {
-                            if (!$state.AudioSamples) { $state.AudioSamples=[int16[]]::new(4096) }
-                            $state.Audio=New-AudioOutput -Channels 2 -Format Pcm16 -SampleRate 44100 -CapacityFrames 4096 -Usage 14
-                            if ($state.Audio.Rate -ne 44100) { throw 'Surface requires 44100 Hz output.' }
-                            Write-AndroidLog ("SURFACE audio negotiated rate={0} channels={1} format={2}" -f $state.Audio.Rate,$state.Audio.Channels,$state.Audio.Format)
-                        }
-                        # Preserve the unwritten part of each interleaved frame batch.
-                        if ($state.AudioOffset -eq $state.AudioFrames) {
-                            $state.AudioOffset=0
-                            $state.AudioFrames=$state.Session.ReadAudioPcm16.Invoke($state.AudioSamples,2048)
-                            if ($state.AudioFrames -lt 0 -or $state.AudioFrames -gt 2048) { throw 'Surface returned an invalid audio frame count.' }
-                        }
-                        if ($state.AudioFrames -gt $state.AudioOffset) {
-                            $remaining=$state.AudioFrames-$state.AudioOffset
-                            $written=$state.Audio.Write($state.AudioSamples,$state.AudioOffset,$remaining)
-                            if ($written -lt 0 -or $written -gt $remaining) { throw "AAudio write returned $written" }
-                            $state.AudioOffset+=$written
-                        }
-                    }
-                } catch {
-                    $reason=$_.Exception.Message
-                    $state.AudioFailed=$true
-                    try { Close-SurfaceAudio $state } catch { Write-AndroidLog 'Surface audio disposal failed' }
-                    Write-AndroidLog ('Surface audio unavailable: '+$reason)
-                }
+            if ($state.Full) {
+                # 512 pixels across the shorter side, and as many as fit along the other.
+                $state.Scale=$side/512
+                $state.Session.Resize([Math]::Clamp([int][Math]::Floor($width/$state.Scale+0.001),512,2048),[Math]::Clamp([int][Math]::Floor($height/$state.Scale+0.001),512,2048))
             }
+            else { $state.Scale=$side/$state.Session.Width }
+            $state.Left=($width-$state.Session.Width*$state.Scale)*0.5
+            $state.Top=($height-$state.Session.Height*$state.Scale)*0.5
+            $state.Animating=$state.Session.Draw([Diagnostics.Stopwatch]::GetTimestamp())
+            Update-SurfaceAudio $state
             Move-CanvasOrigin $canvas $state.Left $state.Top
-            Add-CanvasPixels $canvas $state.Buffer $state.Session.Pixels $state.Session.Width $state.Scale
+            Add-CanvasPixels $canvas $state.Buffer $state.Session.Pixels $state.Session.Width $state.Scale -Height $state.Session.Height
             Invoke-SurfaceRequest $state
         }
         Input={
@@ -160,7 +183,10 @@ function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
     }
     $session.Attach(512,512)
     $Tabs.Add($view)
-    if ($session.Answer) { $session.Answer.Invoke('ready','') }
+    if ($session.Answer) {
+        $session.Answer.Invoke('ready','')
+        Invoke-SurfaceRequest $view.App.State
+    }
 }
 
 class TerminalTab : WorkspaceTab {
@@ -422,5 +448,5 @@ function Receive-ConsoleSubmission {
     $true
 }
 
-Export-ModuleMember -Function Open-SurfaceTab, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
+Export-ModuleMember -Function Open-SurfaceTab, Update-BackgroundSurface, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
     Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission

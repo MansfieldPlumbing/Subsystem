@@ -111,11 +111,17 @@ function global:Update-TabFocus($Previous,$Current) {
     if ($Previous -eq $Current) { return }
     if ($Previous.App) { $Previous.App.Since=0; Stop-LooperTimer -Name Canvas }
     if ($Previous.App.Surface) {
-        $Previous.App.Surface.Pointer.Invoke(3,-1,0,0,0)
-        $Previous.App.State.Down=$false
+        $state=$Previous.App.State
+        # An app that fills the screen goes on speaking behind the other tabs.
+        # Anything else pauses. Pointer -1 means the view is gone.
+        $state.Background=$state.Full -and $state.Animating -and $global:ConsoleTabs.Items.Contains($Previous)
+        $Previous.App.Surface.Pointer.Invoke(3,$(if ($state.Background) { 0 } else { -1 }),0,0,0)
+        $state.Down=$false
         $Previous.App.Surface.Last=0
-        if ($Previous.App.StopAudio) { & $Previous.App.StopAudio $Previous.App.State }
+        if ($state.Background) { Start-LooperTimer -Name SurfaceSound -Milliseconds 10 }
+        elseif ($Previous.App.StopAudio) { & $Previous.App.StopAudio $state }
     }
+    if ($Current.App.Surface) { $Current.App.State.Background=$false }
     foreach ($view in $Previous,$Current) {
         if (!$view.Pty -or !$view.Busy()) { continue }
         $sequence = $view.Model.Terminal.FocusChanged($view -eq $Current)
@@ -175,6 +181,13 @@ function global:Switch-ConsoleTab([int] $Action, [IO.FileInfo] $Script, [string]
     Update-TabFocus $previous $global:ConsoleTabs.Active
     $global:ConsoleAtWall = $false
     Request-WindowDraw
+}
+# Leaves a full screen app for the tabs, on the shell used last or a new one.
+function global:Show-WorkspaceTabs {
+    $tabs=$global:ConsoleTabs
+    $target=$null
+    foreach ($tab in $tabs.Items) { if (!$tab.App -and $tab -ne $tabs.Settings) { $target=$tab } }
+    if ($target) { Switch-ConsoleTab 7 -Target $target } else { Switch-ConsoleTab 0 }
 }
 function global:ConvertTo-CanvasColor([int] $Rgb) {
     ConvertTo-ArgbColor (($Rgb -shr 16) -band 0xff) (($Rgb -shr 8) -band 0xff) ($Rgb -band 0xff)
@@ -507,6 +520,7 @@ Register-WindowDrawHandler {
     if ($tabs.Active.App -and $tabs.Active.App.Caption -is [scriptblock]) {
         $tabs.Active.Caption = & $tabs.Active.App.Caption $tabs.Active.App.State
     }
+    $tabs.Bare = $tabs.Active.App.Surface -and $tabs.Active.App.State.Full -and !$tabs.Active.Failure
     if (!$tabs.Layout($size.Width,$size.Height,$inset.Left,$inset.Top,$inset.Right,$inset.Bottom)) { return }
     $areaW = $tabs.ContentWidth; $areaH = $tabs.ContentHeight
     $bar = $tabs.BarHeight
@@ -525,6 +539,8 @@ Register-WindowDrawHandler {
     $scheme=$global:Profiles.Schemes[(Get-ProfileChoice $global:Profiles $id Schemes)]
     $syntax=$global:Profiles.Syntax[(Get-ProfileChoice $global:Profiles $id Syntax)]
     $background = if ($settingsOpen) { 0x202020 } elseif ($id) { $scheme[1] } else { 0x0c0c0c }
+    # A full screen app's own background reaches under the system bars.
+    if ($tabs.Bare -and $tabs.Active.App.Surface.Pixels) { $background = $tabs.Active.App.Surface.Pixels[0] -band 0xffffff }
     Clear-Canvas $Canvas -Color (ConvertTo-CanvasColor $background)
     $gear = $tabs.MenuWidth
     $plusLeft = $inset.Left+$tabs.Start+$tabs.Visible*$tabs.Width+$tabs.Start
@@ -536,58 +552,60 @@ Register-WindowDrawHandler {
     $muted = ConvertTo-CanvasColor 0xbdbdbd
     $accent = $tabs.Settings.AccentColor
     $global:ConsoleBar = @{ Top = $inset.Top; Plus = $plusLeft; Gear = $gearLeft; MenuEnd = $gearLeft+$gear; Tab = $tabs.Active; Busy = $tabs.Active.Busy() }
-    Add-CanvasRect $Canvas $inset.Left $inset.Top ($inset.Left + $areaW) $gridTop -Color (ConvertTo-CanvasColor 0x202020)
-    for ($i = 0; $i -lt $tabs.Visible; $i++) {
-        $tab = $tabs.Items[$tabs.First+$i]
-        $selected = $tab -eq $tabs.Active
-        $x = $inset.Left + $tabs.Start + $i*$tabs.Width
-        $end = $x + $tabs.Width
-        $bg = if ($selected) { ConvertTo-CanvasColor 0x303030 } else { ConvertTo-CanvasColor 0x191919 }
-        $color = if ($selected) { $fg } else { $muted }
-        $bottom = if ($selected) { $gridTop } else { $gridTop-0.05*$bar }
-        Add-CanvasRoundRect $Canvas ($x+5) $top ($end-5) $bottom (0.15*$b) -Color $bg
-        Add-CanvasRect $Canvas ($x+5) ($bottom-0.2*$bar) ($end-5) $bottom -Color $bg
-        if ($selected) {
-            Add-CanvasRoundRect $Canvas ($x+0.24*$b) ($bottom-0.05*$b) ($end-0.24*$b) $bottom (0.025*$b) -Color $accent
-        }
-        $action = $selected -and ($tabs.CanClose() -or $tab.Busy())
-        $labelWidth = $tabs.Width - 0.42*$b
-        if ($action) { $labelWidth -= $b }
-        if ($tabs.Settings.Indicators -and $tab.Attention) {
-            $labelWidth -= 0.32*$b
-            Add-CanvasCircle $Canvas ($end-0.26*$b) ($top+0.44*$bar) (0.085*$b) -Color $accent
-        }
-        $title = $tab.Caption
-        if ($tab.Busy() -and !$selected) { $title = "• $title" }
-        $fontSize = [float](0.29*$b)
-        $advance = Measure-CanvasText $title -Size $fontSize -Typeface $global:TabFont
-        if ($advance -gt $labelWidth) { $fontSize *= $labelWidth / $advance }
-        Add-CanvasText $Canvas $title -X ($x+0.21*$b) -Y $base -Size $fontSize -Color $color -Typeface $global:TabFont
-        if ($action) {
-            if ($tab.Busy()) {
-                Add-CanvasRoundRect $Canvas ($end-0.62*$b) ($top+0.32*$bar) ($end-0.38*$b) ($top+0.56*$bar) (0.04*$b) -Color $accent
+    if (!$tabs.Bare) {
+        Add-CanvasRect $Canvas $inset.Left $inset.Top ($inset.Left + $areaW) $gridTop -Color (ConvertTo-CanvasColor 0x202020)
+        for ($i = 0; $i -lt $tabs.Visible; $i++) {
+            $tab = $tabs.Items[$tabs.First+$i]
+            $selected = $tab -eq $tabs.Active
+            $x = $inset.Left + $tabs.Start + $i*$tabs.Width
+            $end = $x + $tabs.Width
+            $bg = if ($selected) { ConvertTo-CanvasColor 0x303030 } else { ConvertTo-CanvasColor 0x191919 }
+            $color = if ($selected) { $fg } else { $muted }
+            $bottom = if ($selected) { $gridTop } else { $gridTop-0.05*$bar }
+            Add-CanvasRoundRect $Canvas ($x+5) $top ($end-5) $bottom (0.15*$b) -Color $bg
+            Add-CanvasRect $Canvas ($x+5) ($bottom-0.2*$bar) ($end-5) $bottom -Color $bg
+            if ($selected) {
+                Add-CanvasRoundRect $Canvas ($x+0.24*$b) ($bottom-0.05*$b) ($end-0.24*$b) $bottom (0.025*$b) -Color $accent
             }
-            else { Add-CanvasText $Canvas '×' -X ($end-0.63*$b) -Y ($base+0.04*$b) -Size (0.44*$b) -Color $fg -Typeface $global:TabFont }
+            $action = $selected -and ($tabs.CanClose() -or $tab.Busy())
+            $labelWidth = $tabs.Width - 0.42*$b
+            if ($action) { $labelWidth -= $b }
+            if ($tabs.Settings.Indicators -and $tab.Attention) {
+                $labelWidth -= 0.32*$b
+                Add-CanvasCircle $Canvas ($end-0.26*$b) ($top+0.44*$bar) (0.085*$b) -Color $accent
+            }
+            $title = $tab.Caption
+            if ($tab.Busy() -and !$selected) { $title = "• $title" }
+            $fontSize = [float](0.29*$b)
+            $advance = Measure-CanvasText $title -Size $fontSize -Typeface $global:TabFont
+            if ($advance -gt $labelWidth) { $fontSize *= $labelWidth / $advance }
+            Add-CanvasText $Canvas $title -X ($x+0.21*$b) -Y $base -Size $fontSize -Color $color -Typeface $global:TabFont
+            if ($action) {
+                if ($tab.Busy()) {
+                    Add-CanvasRoundRect $Canvas ($end-0.62*$b) ($top+0.32*$bar) ($end-0.38*$b) ($top+0.56*$bar) (0.04*$b) -Color $accent
+                }
+                else { Add-CanvasText $Canvas '×' -X ($end-0.63*$b) -Y ($base+0.04*$b) -Size (0.44*$b) -Color $fg -Typeface $global:TabFont }
+            }
         }
-    }
-    $press = $global:TabPress
-    if ($press.Drag -and $press.Gap -ge $tabs.First -and $press.Gap -le $tabs.First+$tabs.Visible) {
-        $line = $inset.Left+$tabs.Start+($press.Gap-$tabs.First)*$tabs.Width
-        Add-CanvasRoundRect $Canvas ($line-0.018*$b) $top ($line+0.018*$b) $gridTop (0.018*$b) -Color $accent
-    }
-    $right = $inset.Left + $tabs.Start + $tabs.Visible*$tabs.Width
-    if ($tabs.Start) {
-        if ($tabs.Settings.Indicators -and $tabs.HasAttention(0,$tabs.First)) {
-            Add-CanvasCircle $Canvas ($inset.Left+0.74*$b) ($top+0.22*$bar) (0.07*$b) -Color $accent
+        $press = $global:TabPress
+        if ($press.Drag -and $press.Gap -ge $tabs.First -and $press.Gap -le $tabs.First+$tabs.Visible) {
+            $line = $inset.Left+$tabs.Start+($press.Gap-$tabs.First)*$tabs.Width
+            Add-CanvasRoundRect $Canvas ($line-0.018*$b) $top ($line+0.018*$b) $gridTop (0.018*$b) -Color $accent
         }
-        if ($tabs.Settings.Indicators -and $tabs.HasAttention(($tabs.First+$tabs.Visible),$tabs.Items.Count)) {
-            Add-CanvasCircle $Canvas ($right+0.74*$b) ($top+0.22*$bar) (0.07*$b) -Color $accent
+        $right = $inset.Left + $tabs.Start + $tabs.Visible*$tabs.Width
+        if ($tabs.Start) {
+            if ($tabs.Settings.Indicators -and $tabs.HasAttention(0,$tabs.First)) {
+                Add-CanvasCircle $Canvas ($inset.Left+0.74*$b) ($top+0.22*$bar) (0.07*$b) -Color $accent
+            }
+            if ($tabs.Settings.Indicators -and $tabs.HasAttention(($tabs.First+$tabs.Visible),$tabs.Items.Count)) {
+                Add-CanvasCircle $Canvas ($right+0.74*$b) ($top+0.22*$bar) (0.07*$b) -Color $accent
+            }
+            Add-CanvasText $Canvas '‹' -X ($inset.Left+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
+            Add-CanvasText $Canvas '›' -X ($right+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
         }
-        Add-CanvasText $Canvas '‹' -X ($inset.Left+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
-        Add-CanvasText $Canvas '›' -X ($right+0.4*$b) -Y $base -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
+        Add-CanvasText $Canvas '+' -X ($right+$tabs.Start+0.36*$b) -Y ($base+0.04*$b) -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
+        Add-CanvasText $Canvas '⌄' -X ($gearLeft+0.25*$gear) -Y $base -Size (0.48*$gear) -Color $fg -Typeface $global:TabFont
     }
-    Add-CanvasText $Canvas '+' -X ($right+$tabs.Start+0.36*$b) -Y ($base+0.04*$b) -Size (0.48*$b) -Color $fg -Typeface $global:TabFont
-    Add-CanvasText $Canvas '⌄' -X ($gearLeft+0.25*$gear) -Y $base -Size (0.48*$gear) -Color $fg -Typeface $global:TabFont
     $global:ConsoleLayout = @{ Left=$inset.Left; Top=$gridTop; Width=$areaW; Height=$areaH; Unit=$gear }
     if ($settingsOpen) {
         Show-WorkspaceSettings $Canvas $inset.Left $gridTop $areaW $areaH $gear
@@ -753,6 +771,13 @@ Register-LooperTimer -Name SettingsCoast -OnElapsed {
     Move-SettingsViewport ($v.Speed*$dt)
     $v.Speed*=[Math]::Exp(-5.5*$dt)
     if ([Math]::Abs($v.Speed) -ge 0.1*$v.Unit) { Start-LooperTimer -Name SettingsCoast -Milliseconds 16 }
+}
+Register-LooperTimer -Name SurfaceSound -OnElapsed {
+    foreach ($tab in $global:ConsoleTabs.Items) {
+        if (!$tab.App.Surface -or !$tab.App.State.Background) { continue }
+        if (Update-BackgroundSurface $tab.App.State) { Start-LooperTimer -Name SurfaceSound -Milliseconds 10 }
+        else { $tab.App.State.Background=$false }
+    }
 }
 Register-LooperTimer -Name Canvas -OnElapsed {
     if ($global:ConsoleTabs.Active.App) { Request-WindowDraw }
@@ -943,6 +968,12 @@ Register-InputHandler -Handle {
                 if ($global:SettingsViewport.Expanded) { Invoke-SettingsAction $global:SettingsViewport.Expanded }
                 else { Switch-ConsoleTab 2 }
             }
+            return $true
+        }
+        # Back goes to an app that has screens of its own. It declines on the first.
+        if ($Event.KeyCode -eq 4 -and $tab.App.Surface -and $tab.App.Surface.Answer -and !$tab.Failure) {
+            if (!$tab.App.Surface.Key.Invoke(4,$Event.Action,0)) { return $false }
+            Request-WindowDraw
             return $true
         }
         if ($global:TabPress -and $Event.KeyCode -in 4,111) {
