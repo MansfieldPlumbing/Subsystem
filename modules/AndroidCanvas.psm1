@@ -882,6 +882,8 @@ $script:HandleInput = $null
 $script:InputCallbacks = @()
 $script:AfterInput = $null
 $script:ClipIds = $null
+$script:PickIds = $null
+$script:PickDone = $null
 $script:HapticIds = @{}
 $script:Audio = $null
 $script:KeyIds = $null
@@ -1108,6 +1110,136 @@ function Get-AndroidClipboard {
     }
     finally { Remove-JavaLocalRef $manager }
     $text
+}
+
+# --- 7b. A text document of the user's choosing, and facts about this phone --------------
+
+function ConvertFrom-TextBytes([byte[]] $Bytes) {
+    <# UTF-8, or UTF-16 with a byte order mark. Older files that are neither are read as Latin-1. #>
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xff -and $Bytes[1] -eq 0xfe) { return [Text.Encoding]::Unicode.GetString($Bytes,2,$Bytes.Length-2) }
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xfe -and $Bytes[1] -eq 0xff) { return [Text.Encoding]::BigEndianUnicode.GetString($Bytes,2,$Bytes.Length-2) }
+    $skip = if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xef -and $Bytes[1] -eq 0xbb -and $Bytes[2] -eq 0xbf) { 3 } else { 0 }
+    try { return [Text.UTF8Encoding]::new($false,$true).GetString($Bytes,$skip,$Bytes.Length-$skip) }
+    catch [Text.DecoderFallbackException] { return [Text.Encoding]::Latin1.GetString($Bytes) }
+}
+
+function Open-AndroidTextDocument {
+    <# Shows Android's own file picker (Intent.ACTION_OPEN_DOCUMENT, text/plain) and returns at once.
+       OnComplete later gets 'document' and the text, or 'failed' and a reason. Cancelling calls nothing.
+       The picker grants access to the one file chosen. Needs no storage permission. Main thread only. #>
+    param([Parameter(Mandatory)][scriptblock] $OnComplete, [int] $MaximumBytes = 1048576)
+    $hostType = $null
+    foreach ($assembly in [AppDomain]::CurrentDomain.GetAssemblies()) {
+        $hostType = $assembly.GetType('Dev.MansfieldPlumbing.Pwsh.NativeHost')
+        if ($hostType) { break }
+    }
+    if (!$hostType) { throw 'This host cannot receive a chosen file.' }
+    if ($null -eq $script:PickIds) {
+        $activity = Get-JavaClass 'android/app/Activity'; $intent = Get-JavaClass 'android/content/Intent'
+        $resolver = Get-JavaClass 'android/content/ContentResolver'; $descriptor = Get-JavaClass 'android/os/ParcelFileDescriptor'
+        $script:PickIds = @{
+            Intent = $intent
+            Create = Get-JavaMethod $intent '<init>' '(Ljava/lang/String;)V'
+            Category = Get-JavaMethod $intent 'addCategory' '(Ljava/lang/String;)Landroid/content/Intent;'
+            Type = Get-JavaMethod $intent 'setType' '(Ljava/lang/String;)Landroid/content/Intent;'
+            Data = Get-JavaMethod $intent 'getData' '()Landroid/net/Uri;'
+            Start = Get-JavaMethod $activity 'startActivityForResult' '(Landroid/content/Intent;I)V'
+            Resolver = Get-JavaMethod $activity 'getContentResolver' '()Landroid/content/ContentResolver;'
+            Open = Get-JavaMethod $resolver 'openFileDescriptor' '(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;'
+            Detach = Get-JavaMethod $descriptor 'detachFd' '()I'
+        }
+    }
+    $script:PickDone = $OnComplete
+    $script:PickLimit = $MaximumBytes
+    # Kept for the process: the receiver calls through this field.
+    $hostType.GetField('OnActivityResultHandler').SetValue($null, [Action[int,int,IntPtr]]{
+        param($request, $result, $data)
+        if ($request -ne 0x4b31 -or !$script:PickDone) { return }
+        $done = $script:PickDone; $script:PickDone = $null
+        if ($result -ne -1 -or $data -eq [IntPtr]::Zero) { return }   # RESULT_OK is -1
+        try { $answer = @('document', (Read-AndroidDocument $data $script:PickLimit)) }
+        catch { $answer = @('failed', $_.Exception.GetBaseException().Message) }
+        & $done @answer
+    })
+    $j = $script:Jni; $k = $script:PickIds
+    $refs = [Collections.Generic.List[IntPtr]]::new()
+    try {
+        $action = New-JavaString 'android.intent.action.OPEN_DOCUMENT'; $refs.Add($action)
+        $category = New-JavaString 'android.intent.category.OPENABLE'; $refs.Add($category)
+        $type = New-JavaString 'text/plain'; $refs.Add($type)
+        $intent = Invoke-JavaCall $j.NewObjectA $k.Intent $k.Create @([IntPtr]$action); $refs.Add($intent)
+        $refs.Add((Invoke-JavaCall $j.CallObjectMethodA $intent $k.Category @([IntPtr]$category)))
+        $refs.Add((Invoke-JavaCall $j.CallObjectMethodA $intent $k.Type @([IntPtr]$type)))
+        Invoke-JavaCall $j.CallVoidMethodA (Get-ActivityObject) $k.Start @([IntPtr]$intent, [int]0x4b31)
+    }
+    catch { $script:PickDone = $null; throw }
+    finally { foreach ($ref in $refs) { Remove-JavaLocalRef $ref } }
+}
+
+function Read-AndroidDocument([IntPtr] $Intent, [int] $MaximumBytes) {
+    $j = $script:Jni; $k = $script:PickIds
+    $uri = $resolver = $mode = $descriptor = [IntPtr]::Zero
+    try {
+        $uri = Invoke-JavaCall $j.CallObjectMethodA $Intent $k.Data
+        if ($uri -eq [IntPtr]::Zero) { throw 'Android returned no file.' }
+        $resolver = Invoke-JavaCall $j.CallObjectMethodA (Get-ActivityObject) $k.Resolver
+        $mode = New-JavaString 'r'
+        $descriptor = Invoke-JavaCall $j.CallObjectMethodA $resolver $k.Open @([IntPtr]$uri, [IntPtr]$mode)
+        if ($descriptor -eq [IntPtr]::Zero) { throw 'The file could not be opened.' }
+        $handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr](Invoke-JavaCall $j.CallIntMethodA $descriptor $k.Detach), $true)
+    }
+    finally { foreach ($ref in $uri, $resolver, $mode, $descriptor) { Remove-JavaLocalRef $ref } }
+    $stream = [IO.FileStream]::new($handle, [IO.FileAccess]::Read, 1)
+    try {
+        $bytes = [byte[]]::new($MaximumBytes + 1); $count = 0
+        while ($count -lt $bytes.Length -and ($read = $stream.Read($bytes, $count, $bytes.Length - $count)) -gt 0) { $count += $read }
+    }
+    finally { $stream.Dispose() }
+    if ($count -gt $MaximumBytes) { throw "That file is larger than $([int]($MaximumBytes / 1048576)) MB." }
+    [Array]::Resize([ref]$bytes, $count)
+    ConvertFrom-TextBytes $bytes
+}
+
+function Get-AndroidDeviceSummary {
+    <# Model, chip and versions. Nothing that identifies one phone or person: no serial, account, name or build fingerprint. #>
+    $get = Get-NativeExport 'libc.so' '__system_property_get' ([int]) @([IntPtr], [IntPtr])
+    $value = $Interop::AllocHGlobal(92)   # PROP_VALUE_MAX
+    try {
+        $read = { param($name) $script:SystemProperty = ''; Invoke-WithUtf8 $name { param($n) if ($get.Invoke($n, $value) -gt 0) { $script:SystemProperty = $Interop::PtrToStringUTF8($value) } }; $script:SystemProperty }
+        $chip = "$(& $read 'ro.soc.manufacturer') $(& $read 'ro.soc.model')".Trim()
+        $lines = @("Phone: $(& $read 'ro.product.manufacturer') $(& $read 'ro.product.model')"
+            "Chip: $(if ($chip) { $chip } else { 'not reported' })"
+            "Android: $(& $read 'ro.build.version.release'), API $(& $read 'ro.build.version.sdk')")
+    }
+    finally { $Interop::FreeHGlobal($value) }
+    $lines += "Runtime: .NET $([Environment]::Version), PowerShell $($PSVersionTable.PSVersion)"
+    $lines -join "`n"
+}
+
+function Get-AndroidConditionSummary {
+    <# Thermal state (NDK thermal.h, API 30 and 31) and processor clocks at this moment. #>
+    $parts = @()
+    try {
+        $acquire = Get-NativeExport 'libandroid.so' 'AThermal_acquireManager' ([IntPtr]) @()
+        $release = Get-NativeExport 'libandroid.so' 'AThermal_releaseManager' ([void]) @([IntPtr])
+        $manager = $acquire.Invoke()
+        if ($manager -ne [IntPtr]::Zero) {
+            try {
+                $status = (Get-NativeExport 'libandroid.so' 'AThermal_getCurrentThermalStatus' ([int]) @([IntPtr])).Invoke($manager)
+                $names = 'none','light','moderate','severe','critical','emergency','shutdown'
+                $parts += "thermal throttling $(if ($status -ge 0 -and $status -lt 7) { $names[$status] } else { 'not reported' })"
+                $headroom = (Get-NativeExport 'libandroid.so' 'AThermal_getThermalHeadroom' ([float]) @([IntPtr], [int])).Invoke($manager, 0)
+                if ([float]::IsFinite($headroom)) { $parts += "heat $($headroom.ToString('F2', [Globalization.CultureInfo]::InvariantCulture)) of the severe limit" }
+            }
+            finally { $release.Invoke($manager) }
+        }
+    }
+    catch { $parts += 'thermal state not available' }
+    $clocks = @(for ($cpu = 0; $cpu -lt [Environment]::ProcessorCount; $cpu++) {
+        try { ([long][IO.File]::ReadAllText("/sys/devices/system/cpu/cpu$cpu/cpufreq/scaling_cur_freq") / 1e6).ToString('F1', [Globalization.CultureInfo]::InvariantCulture) } catch { }
+    })
+    $parts += if ($clocks.Count) { "processor clocks $($clocks -join ' ') GHz" } else { 'processor clocks not available' }
+    $parts -join ', '
 }
 
 function Invoke-HapticFeedback {
@@ -1570,6 +1702,7 @@ function Connect-AndroidSurface([IntPtr] $Window, [IntPtr] $Queue) {
 Export-ModuleMember -Function Connect-AndroidSurface, New-NativeFunction, Get-NativeExport, Write-AndroidLog, ConvertTo-ArgbColor,
     Get-SystemBarInsets, Register-InputHandler, Request-WindowDraw, Set-AndroidClipboard, Get-AndroidClipboard,
     Invoke-HapticFeedback, Register-LooperTimer, Start-LooperTimer, Stop-LooperTimer, New-AudioOutput, Open-AudioOutput, Write-AudioOutput, Close-AudioOutput,
+    Open-AndroidTextDocument, Get-AndroidDeviceSummary, Get-AndroidConditionSummary,
     Open-AndroidEditor, Read-AndroidEditor, Close-AndroidEditor, Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Join-AndroidDeadKey, Get-AndroidTypeface, Get-AndroidSystemTypeface, Remove-AndroidTypeface,
     Add-CanvasPixels, Remove-CanvasPixels, Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,

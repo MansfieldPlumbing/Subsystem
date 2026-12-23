@@ -12,7 +12,9 @@
 #                   weights.bin, tables.bin, scales.bin
 #   generator-tail/system/ Kokoroku.ps1, Kokoroku.dll
 param([string] $Root,[string] $Composition='Preferred',[ValidateRange(1,8)][int] $Workers=3,
-    [string] $Name='Live generator',$Link,[scriptblock] $Until={ $false })
+    [string] $Name='Live generator',$Link,
+    [Collections.IDictionary] $Voices=([ordered]@{af_heart='Heart'}),[scriptblock] $UseVoice,
+    [scriptblock] $Until={ $false })
 $ErrorActionPreference = 'Stop'
 if (!$Root) {
     if (!$env:PWSH_USER_SCRIPTS) { throw 'Give -Root, the folder with the generator files.' }
@@ -102,7 +104,10 @@ try {
         InputType=[Reflection.Assembly]::LoadFile($paths.Input).GetType('KokoroLiveInput',$true)
         System=$paths.System; Composition=$Composition; Workers=$Workers; State=$state
     }
-    Connect-KokorokuLive -Link $Link -Live $live -Name $Name -Until $Until
+    # Which build this is, for copied results.
+    $versions = foreach ($part in 'Library','Weights','System','Session') { "$($part.ToLowerInvariant()) $([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($paths[$part]))).Substring(0,12))" }
+    $about = "Generator files (SHA-256): $($versions -join ', ')`nFront end: $Composition, $Workers workers"
+    Connect-KokorokuLive -Link $Link -Live $live -Name $Name -Until $Until -About $about -Voices $Voices -UseVoice $UseVoice
 }
 finally {
     $ended = $true

@@ -40,6 +40,39 @@ function Close-SurfaceAudio($State) {
         } finally { $output.Dispose() }
     }
 }
+# Does what a packaged app asks of its tab. An app asks by itself, so only small
+# reversible things are here: nothing is sent, and reading the clipboard or a
+# document follows the user's own tap on the app.
+function Invoke-SurfaceRequest($State) {
+    $app=$State.Session
+    if (!$app.Request -or !$app.Answer) { return }
+    # Bounded, so an app that keeps asking cannot hold the activity thread.
+    for ($i=0;$i -lt 8;$i++) {
+        $want=$app.Request.Invoke()
+        if (!$want) { return }
+        $kind,$text=$want.Split("`n",2)
+        try {
+            switch -CaseSensitive ($kind) {
+                'keyboard' { Show-WorkspaceKeyboard }
+                'hide' { Hide-WorkspaceKeyboard }
+                'paste' { $app.Answer.Invoke('insert',(Get-AndroidClipboard)) }
+                'copy' { Set-AndroidClipboard -Text $text; $app.Answer.Invoke('copied','') }
+                'device' { $app.Answer.Invoke('device',"App build: $($app.Labels.Method.Module.ModuleVersionId)`n$(Get-AndroidDeviceSummary)") }
+                'conditions' { $app.Answer.Invoke('conditions',(Get-AndroidConditionSummary)) }
+                'open' {
+                    $answer=$app.Answer
+                    Open-AndroidTextDocument -OnComplete {
+                        param($result,$value)
+                        $answer.Invoke($result,$value)
+                        Request-WindowDraw
+                    }.GetNewClosure()
+                }
+                default { throw "This host does not know '$kind'." }
+            }
+        }
+        catch { $app.Answer.Invoke('failed',$_.Exception.GetBaseException().Message) }
+    }
+}
 function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
     if (!$Session) { $Session=$Tabs.Surface }
     $session=$Session
@@ -96,10 +129,20 @@ function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
             }
             Move-CanvasOrigin $canvas $state.Left $state.Top
             Add-CanvasPixels $canvas $state.Buffer $state.Session.Pixels $state.Session.Width $state.Scale
+            Invoke-SurfaceRequest $state
         }
         Input={
             param($state,$event,$x,$y)
-            if ($event.Type -eq 'key') { return $state.Session.Key.Invoke($event.KeyCode,$event.Action,$event.MetaState) }
+            if ($event.Type -eq 'key') {
+                $used=$state.Session.Key.Invoke($event.KeyCode,$event.Action,$event.MetaState)
+                # A key the app leaves alone arrives as the character it types.
+                if (!$used -and $state.Session.Answer -and $event.Action -eq 0 -and $event.Unicode -ge 32 -and !($event.MetaState -band 0x1000)) {
+                    $state.Session.Answer.Invoke('insert',[char]::ConvertFromUtf32($event.Unicode))
+                    $used=$true
+                }
+                Invoke-SurfaceRequest $state
+                return $used
+            }
             if ($state.Scale -le 0) { return $false }
             $action=$event.Action
             if ($event.Pointers -gt 1) { $action=3 }
@@ -111,11 +154,13 @@ function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
             if (!$state.Down -or $action -notin 0,1,2,3) { return $false }
             $state.Session.Pointer.Invoke($action,0,$px,$py,[Environment]::TickCount64)
             if ($action -in 1,3) { $state.Down=$false }
+            Invoke-SurfaceRequest $state
             return $true
         }
     }
     $session.Attach(512,512)
     $Tabs.Add($view)
+    if ($session.Answer) { $session.Answer.Invoke('ready','') }
 }
 
 class TerminalTab : WorkspaceTab {

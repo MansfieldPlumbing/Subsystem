@@ -67,7 +67,7 @@ Assert-That (!(Show-Frame 'ready')) 'A ready app asked to animate'
 
 # One tone, cut two ways, must give the same sound, at the right pitch and level.
 $tone = New-Tone 100000
-$app.Pointer(0,0,60,450,0); $app.Pointer(1,0,60,450,0)
+$app.Pointer(0,0,60,400,0); $app.Pointer(1,0,60,400,0)
 $whole = Receive-Speech $tone @(100000)
 Assert-That (!$link.Active -and !(Show-Frame 'spoken')) 'Finished speech kept animating'
 Assert-That ($link.Say('again')) 'Say was refused'
@@ -95,12 +95,12 @@ Assert-That ($link.Offer($request.Id,$tone,2400,2400,0) -eq 2400 -and $app.ReadA
 "PASS a gap after $first frames keeps the request open"
 
 # Stop, on touch. The generator learns of it at its next call.
-$app.Pointer(0,0,60,450,0)
+$app.Pointer(0,0,60,400,0)
 Assert-That (!$link.Active -and $app.ReadAudioPcm16($buffer,2048) -eq 0) 'Sound continued after Stop'
 Assert-That (Show-Frame 'stopping') 'The app stopped watching for the generator'
 Assert-That ($link.Offer($request.Id,$tone,4800,2400,0) -eq -1 -and !$link.IsWanted($request.Id)) 'Stopped speech was accepted'
 Assert-That (!(Show-Frame 'stopped') -and $link.StopSeenAt -ge $link.StoppedAt) 'The stop was not measured'
-$app.Pointer(1,0,60,450,0)
+$app.Pointer(1,0,60,400,0)
 Assert-That (!$link.Active) 'Releasing Stop started speech'
 
 # Interrupting with new speech drops everything from the old request.
@@ -120,7 +120,7 @@ Assert-That (!$link.Active) 'Closing the view left speech running'
 function Get-WaveHeight {
     [void](Show-Frame 'wave')
     $heights = [int[]]::new(464)
-    for ($x=0; $x -lt 464; $x++) { for ($y=195; $y -lt 334; $y++) { if ($pixels[$y*512+24+$x] -ne -15789805) { $heights[$x]++ } } }
+    for ($x=0; $x -lt 464; $x++) { for ($y=175; $y -lt 286; $y++) { if ($pixels[$y*512+24+$x] -ne -15789805) { $heights[$x]++ } } }
     return ,$heights
 }
 [void]$link.Say('wave'); $request = $link.Take(0)
@@ -134,7 +134,7 @@ for ($i=0; $i -lt 5; $i++) { [void]$app.ReadAudioPcm16($buffer,2048) }
 Assert-That ($app.Player.Position -eq 6687 -and $heard -ge 3343 -and $heard -lt 6687) "The waveform is at $heard of $($app.Player.Position)"
 while ($app.ReadAudioPcm16($buffer,2048)) { }
 $link.Active = $true; [void](Show-Frame 'wave'); Start-Sleep -Milliseconds 200; $heights = Get-WaveHeight; $link.Active = $false
-$loud = @(for ($x=0; $x -lt 464; $x++) { if ($heights[$x] -gt 60) { $x } })
+$loud = @(for ($x=0; $x -lt 464; $x++) { if ($heights[$x] -gt 50) { $x } })
 # 250 columns end at the right edge. The tone covers columns 100 to 149.
 Assert-That ($loud.Count -eq 50 -and $loud[0] -eq 314 -and $loud[-1] -eq 363) "The loud stretch was drawn at $($loud[0]) to $($loud[-1])"
 Assert-That (($heights | Select-Object -Last 90 | Measure-Object -Maximum).Maximum -le 2) 'Silence was drawn as sound'
@@ -182,13 +182,16 @@ Assert-That ($link.Written -eq 240000 -and [Math]::Abs($shown-10/$seconds)/$show
 # The connection script, with stand-ins for the four live session functions it
 # calls. Each step makes 200 ms of a marker sound, one value per request.
 . "$PSScriptRoot/../scripts/apps/KokorokuLive.ps1"
-$live = @{Waiting=[Collections.Generic.Queue[object]]::new();Sound=[Collections.Generic.List[byte[]]]::new();Taken=0;Said=0;Starts=0;Stops=0;Clears=0;Feed=$null}
+$live = @{Waiting=[Collections.Generic.Queue[object]]::new();Sound=[Collections.Generic.List[byte[]]]::new();Taken=0;Said=0;LevelMs=0.0;PackMs=0.0;DspWaitMs=0.0;Voice='';Spoken=[Collections.Generic.List[string]]::new();Starts=0;Stops=0;Clears=0;Feed=$null}
 $live.Feed = [pscustomobject]@{Flushed=$true;Next=0} | Add-Member -PassThru ScriptMethod Ready { $false }
 function Start-KokoroLive($Live) { $Live.Starts++ }
-function Add-KokoroLiveText($Live,[string[]] $Text) { $Live.Said++; foreach ($i in 1..$(if ($Text[0] -ceq 'long') { 500 } else { 5 })) { $Live.Waiting.Enqueue($i) } }
+function Add-KokoroLiveText($Live,[string[]] $Text) { $Live.Said++; 
+    $refused = if ($Text[0].Contains('Zanzibar')) { "Cannot say '$($Text[0])' at line 3" }
+    foreach ($i in 1..$(if ($Text[0] -ceq 'long') { 500 } else { 5 })) { $Live.Waiting.Enqueue([pscustomobject]@{Text=$Text[0];Error=$refused}) }
+}
 function Step-KokoroLive($Live) {
     if (!$Live.Waiting.Count) { return $false }
-    [void]$Live.Waiting.Dequeue()
+    $Live.Spoken.Add($Live.Waiting.Dequeue().Text)
     $marks = [int16[]]::new(4800); [Array]::Fill($marks,[int16](1000*$Live.Said))
     $bytes = [byte[]]::new(9600); [Buffer]::BlockCopy($marks,0,$bytes,0,9600); $Live.Sound.Add($bytes)
     return $true
@@ -217,6 +220,76 @@ Assert-That ($live.Starts -eq 1 -and $live.Stops -eq 1 -and $live.Clears -eq 1 -
 Assert-That ($link.Written -eq 24000 -and $link.Generator -eq '') 'The answer was not complete, or the session stayed attached'
 'PASS the connection script speaks, is interrupted part way, answers, and shuts down once'
 
+# Long text is cut at sentence ends into pieces the front end accepts. Nothing
+# is lost, and a piece it refuses is passed over and counted.
+$sentences = foreach ($i in 1..400) { "Sentence number $i, with a comma, runs on for a while and then stops." }
+$long = ($sentences -join ' ')+"`n`nA last paragraph`nover two lines, 1234567890 1234567890 1234567890 1234567890 1234567890 1234567890."
+$at = 0; $pieces = @(while ($at -lt $long.Length) { $piece = Get-KokorokuPiece $long $at; $at = $piece.Next; $piece.Text })
+Assert-That (($pieces -join ' ') -ceq ($long -replace '\s+',' ')) 'Cutting changed the text'
+Assert-That (!($pieces -cnotmatch '[.,\d]$') -and ($pieces | Measure-Object Length -Maximum).Maximum -le 200) 'A piece is too long or ends in the wrong place'
+Assert-That ((Get-KokorokuPiece ('x'*1000) 0).Next -eq 200 -and (Get-KokorokuPiece (('We met Dr. Hale. '*11)+'and Mr. Brown then left the room') 0).Text.EndsWith('Hale.') -and (Get-KokorokuPiece 'One. Two.' 0).Text -ceq 'One. Two.') 'Unbroken or short text was cut wrongly'
+$live.Spoken.Clear(); $script:Turn = 0
+$mixed = ($sentences[0..19] -join ' ')+"`n`nZanzibar is refused.`n`n***`n`nThe end."
+Connect-KokorokuLive -Link $link -Live $live -Name 'Stand-in' -About 'Files 1234' -Voices ([ordered]@{af_heart='Heart';test_b='Second'}) -UseVoice { param($l,$id) $l.Voice=$id } -Until {
+    $script:Turn++
+    if ($script:Turn -eq 1) { $app.Text = $mixed; $app.Screen = 2; $app.Pointer(0,0,100,90,0); $app.Pointer(1,0,100,90,0); $app.Input(3) }
+    return $script:Turn -ge 3
+}
+Assert-That ($live.Voice -ceq 'test_b' -and $link.VoiceNames.Count -eq 2) 'The chosen voice did not reach the generator'
+Assert-That ((($live.Spoken | Select-Object -Unique) -join ' ') -ceq (($sentences[0..19] -join ' ')+' The end.')) 'Speech lost or repeated text'
+Assert-That ($link.Skipped -eq 5 -and $link.Failure -eq '') "Skipped $($link.Skipped), failure '$($link.Failure)'"
+'PASS text of any length is spoken in pieces, a refused piece is passed over, and the chosen voice is used'
+
+# Copied results: asked for by a tap, answered by the host, without the text.
+$app.Answer('ready',''); Assert-That ($app.Request() -ceq 'device' -and $app.Request() -ceq '') 'The app did not ask about the device'
+$app.Answer('device','Phone: Test 1'); [void](Show-Frame 'results')
+function Use-Button([int] $X,[int] $Y) { $app.Pointer(0,0,$X,$Y,0); $app.Pointer(1,0,$X,$Y,0) }
+Use-Button 450 460; Assert-That ($app.Request() -ceq 'conditions') 'Copy did not ask for conditions'
+$app.Answer('conditions','thermal throttling none')
+$report = $app.Request()
+if ($ImageDirectory) { [IO.File]::WriteAllText((Join-Path $ImageDirectory 'report.txt'),$report) }
+Assert-That ($report.StartsWith("copy`nKokoroku results`n")) 'Nothing was copied'
+foreach ($part in 'Phone: Test 1','Now: thermal throttling none','Files 1234','test_b','Speed test','x real time','LevelMs','skipped 5') { Assert-That ($report.Contains($part)) "The results lack '$part'" }
+foreach ($word in 'Zanzibar','Sentence','comma','refused') { Assert-That ($report -notmatch $word) "The results contain the spoken word '$word'" }
+$app.Answer('copied',''); [void](Show-Frame 'copied'); Assert-That ($app.Notice.StartsWith('Results copied')) 'Copying was not confirmed'
+'PASS copied results carry the figures, the device and the voice, and none of the text'
+
+# Text: typed, pasted, opened, and edited with keys.
+$app.Input(4); [void](Show-Frame 'text')
+Use-Button 400 400; Assert-That ($app.Text -ceq '') 'Clear left text'
+Use-Button 100 100; Assert-That ($app.Request() -ceq 'keyboard') 'Tapping the text did not ask for the keyboard'
+[void](Show-Frame 'empty')
+$app.Answer('compose','hel'); [void](Show-Frame 'composing'); Assert-That ($app.Text -ceq '') 'A suggestion was kept too early'
+$app.Answer('compose',''); $app.Answer('insert','Hello '); $app.Answer('erase',''); $app.Answer('insert','!')
+Assert-That ($app.Text -ceq 'Hello!') "Typing gave '$($app.Text)'"
+Use-Button 60 400; Assert-That ($app.Request() -ceq 'paste') 'Paste did not ask the host'
+$app.Answer('insert',"`r`n`tcaf`u{E9} `u{1F600}`0")
+Assert-That ($app.Text -ceq "Hello!`n caf`u{E9} `u{1F600}") 'Pasted text was changed wrongly'
+[void](Show-Frame 'pasted')
+[void]$app.Key(67,0,0); Assert-That ($app.Text -ceq "Hello!`n caf`u{E9} ") 'Backspace split a symbol'
+[void](Show-Frame 'pasted2')
+[void]$app.Key(19,0,0); [void]$app.Key(122,0,0); [void]$app.Key(112,0,0); Assert-That ($app.Text.StartsWith('ello!')) 'Up, Home or Delete went wrong'
+Assert-That (!$app.Key(29,0,0)) 'A letter key was swallowed'
+Use-Button 250 400; Assert-That ($app.Request() -ceq 'open') 'Open did not ask the host'
+$clock = [Diagnostics.Stopwatch]::StartNew(); $app.Answer('document',('Many words of text. '*52000)); [void](Show-Frame 'document'); $first = $clock.ElapsedMilliseconds
+$clock.Restart(); [void](Show-Frame 'document'); $next = $clock.ElapsedMilliseconds
+Assert-That ($app.Text.Length -eq 1040000 -and $app.Lines.Count -gt 20000) "The file did not arrive whole: $($app.Lines.Count) lines"
+$app.Pointer(0,0,100,300,0); $app.Pointer(2,0,100,70,0); $app.Pointer(1,0,100,70,0)
+Assert-That ($app.FirstLine -eq 10 -and $app.Request() -ceq '') 'Dragging did not scroll'
+$app.Answer('insert',('x'*20000)); Assert-That ($app.Text.Length -eq 1040000 -and $app.Notice.Length) 'Text past the limit was taken'
+$app.Text = 'w'*500; $app.Caret = 500; $app.Changed = $true; [void](Show-Frame 'unbroken')
+Assert-That ($app.Lines.Count -gt 1 -and $app.LineEnd($app.Text,0) -eq $app.Lines[1]) 'A long word lost a letter on screen'
+Use-Button 400 460; Assert-That ($app.Screen -eq 0 -and $app.Request() -ceq 'hide') 'Done did not close the keyboard'
+"PASS typing, pasting and opening text work; a 1 MB file takes $first ms to lay out once and $next ms a frame after"
+
+# Voices are whatever the generator supplies.
+$link.SetVoices([string[]]@(1..9 | ForEach-Object { "v$_" }),[string[]]@(1..9 | ForEach-Object { "Voice $_" }))
+$app.Input(5); $app.Pointer(0,0,100,300,0); $app.Pointer(2,0,100,40,0); $app.Pointer(1,0,100,40,0); [void](Show-Frame 'voices')
+Use-Button 100 310; Assert-That ($app.Screen -eq 0 -and $link.VoiceIds[$link.Chosen] -ceq 'v9') 'The last voice could not be chosen'
+$link.SetVoices([string[]]@('new','v9'),[string[]]@('New','Voice 9')); Assert-That ($link.Chosen -eq 1) 'The chosen voice was lost'
+'PASS any number of voices can be listed, and the choice survives a new list'
+
+$app.Text = 'A short text.'
 $link.Attach('Test tone')
 $link.Fail(0,'ignored'); Assert-That ($link.Failure -eq '') 'A stale failure was shown'
 [void]$link.Say('x'); $request = $link.Take(0); $link.Fail($request.Id,'The DSP refused the program')

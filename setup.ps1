@@ -2242,12 +2242,12 @@ function Add-SettingsEntry {
         $il.Emit($op::Stloc,$app)
         $il.Emit($op::Newobj,$sessionType.GetConstructor([type[]]@()))
         $il.Emit($op::Stloc,$session)
-        foreach ($name in 'Labels','Input','Frame','Pointer','Key','ReadAudioPcm16') {
+        foreach ($name in 'Labels','Input','Frame','Pointer','Key','ReadAudioPcm16','Request','Answer') {
             $binding = $sessionType.GetField($name)
             $invoke = $binding.FieldType.GetMethod('Invoke')
             $types = [type[]]@(foreach ($parameter in $invoke.GetParameters()) { $parameter.ParameterType })
             $target = $SurfaceType.GetMethod($name,$types)
-            if (!$target -and $name -eq 'ReadAudioPcm16') { continue }
+            if (!$target -and $name -in 'ReadAudioPcm16','Request','Answer') { continue }
             if (!$target -or $target.IsStatic -or $target.ReturnType -ne $invoke.ReturnType) { throw "Invalid Surface.$name signature." }
             $il.Emit($op::Ldloc,$session)
             $il.Emit($op::Ldloc,$app)

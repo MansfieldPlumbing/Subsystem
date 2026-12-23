@@ -479,6 +479,9 @@ class SurfaceSession {
     [Action[int]] $Input
     [Func[int[],int,int,double,bool]] $Frame
     [Func[int16[],int,int]] $ReadAudioPcm16
+    # Optional pair: what the app wants from its tab, and the tab's answers.
+    [Func[string]] $Request
+    [Action[string,string]] $Answer
     [int[]] $Pixels
     [int] $Width
     [int] $Height

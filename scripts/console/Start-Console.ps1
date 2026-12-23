@@ -821,7 +821,8 @@ function global:Hide-WorkspaceKeyboard {
     Start-LooperTimer -Name Insets -Milliseconds 350
     if ($global:EditorTab) {
         Stop-LooperTimer -Name Editor
-        $global:EditorTab.Model.EditorSetComposition('')
+        if ($global:EditorTab.App) { $global:EditorTab.App.Surface.Answer.Invoke('compose','') }
+        else { $global:EditorTab.Model.EditorSetComposition('') }
         $global:EditorTab = $null
         Close-AndroidEditor
     }
@@ -829,8 +830,10 @@ function global:Hide-WorkspaceKeyboard {
 }
 function global:Show-WorkspaceKeyboard {
     $tab = $global:ConsoleTabs.Active
-    if ($tab.App) { return }
-    if ($global:ConsoleTabs.Settings.Ime) {
+    # A packaged app that takes text always gets Android's editor, so suggestions
+    # and swiping work. Keys still arrive one by one if that is unavailable.
+    if ($tab.App -and (!$tab.App.Surface -or !$tab.App.Surface.Answer)) { return }
+    if ($global:ConsoleTabs.Settings.Ime -or $tab.App) {
         try {
             Open-AndroidEditor
             $global:EditorTab = $tab
@@ -868,11 +871,16 @@ Register-LooperTimer -Name Editor -OnElapsed {
         $changed = $global:Preedit -cne $preview
         if ($changed) {
             $global:Preedit = $preview
-            $model.EditorSetComposition($preview)
+            if ($tab.App) { $tab.App.Surface.Answer.Invoke('compose',$preview) }
+            else { $model.EditorSetComposition($preview) }
         }
         if (!$edit.Composing -and ($edit.Delete -or $edit.Text.Length)) {
             $changed = $true
-            if ($tab.Pty) {
+            if ($tab.App) {
+                if ($edit.Delete) { $tab.App.Surface.Answer.Invoke('erase','') }
+                if ($edit.Text) { $tab.App.Surface.Answer.Invoke('insert',$edit.Text) }
+            }
+            elseif ($tab.Pty) {
                 if ($tab.Busy()) {
                     if ($edit.Delete) { Send-PwshPty $tab.Pty "`u{7f}" }
                     if ($edit.Text) { Send-PwshPty $tab.Pty ($edit.Text.Replace("`n","`r")) }

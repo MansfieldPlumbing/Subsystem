@@ -187,6 +187,7 @@ A public Surface class supplies a parameterless constructor and these methods.
 | `[bool] Key([int] $Code,[int] $Action,[int] $Meta)` | Receive a key and return whether it was consumed |
 | `[bool] Frame([int[]] $Pixels,[int] $Width,[int] $Height,[double] $Seconds)` | Fill the borrowed row-major ARGB buffer and request another frame only if needed |
 | Optional `[int] ReadAudioPcm16([int16[]] $Samples,[int] $MaxFrames)` | Drain up to MaxFrames of interleaved stereo PCM16 at 44100 Hz and return the number of frames supplied |
+| Optional pair `[string] Request()` and `[void] Answer([string] $Kind,[string] $Text)` | Ask the tab for things only the host can do. See below |
 
 The application owns state across presentation changes. SurfaceSession owns
 the buffer. The Android presenter holds a bitmap, one integer array and the
@@ -209,6 +210,29 @@ the square frame, maps a single pointer back into logical coordinates and
 cancels capture on a second contact or loss of tab focus. The movable
 controls currently belong to the initial presentation.
 
+### What an app can ask of its tab
+
+After every draw, touch and key the workspace tab calls `Request()` until it
+returns an empty string, at most eight times. The first line is what is wanted
+and the rest is its text. Results come back through `Answer`. The first
+presenter, before Open in tab, does not call either, so an app should wait for
+`ready` before offering any of this.
+
+| Request | Answer |
+| --- | --- |
+| `keyboard`, `hide` | Typed text as `insert`, backspace as `erase`, and a word still being composed as `compose`, which replaces the last one |
+| `paste` | The clipboard as `insert` |
+| `copy` and text | `copied` |
+| `open` | Android's file picker for one text file, then its text as `document`. Nothing if the user goes back. Files over 1 MB are refused |
+| `device` | App build, phone model, chip, Android and runtime versions. No serial number, account or name |
+| `conditions` | Thermal state and processor clocks at that moment |
+
+Anything that fails comes back as `failed` and a reason. Characters from
+keys that `Key` returned false for also arrive as `insert`. Ask for `paste`,
+`copy` and `open` only after a tap by the user.
+`tools/Test-SurfaceRequests.ps1` checks this with stand-ins for Android. The
+Android calls themselves have not run on a phone yet.
+
 ### Kokoroku speech demo
 
 scripts/graphics/Kokoroku.ps1 is a Surface that speaks. Build it like Cube, and
@@ -228,10 +252,12 @@ The generator is not in the app. It attaches from the same process through
 | Generator calls | Meaning |
 | --- | --- |
 | `Attach(name)`, `Detach()` | Come and go. Without a generator the app says so and starts nothing |
-| `Take(ms)` | Wait for the next request: Id, Text and Silent |
+| `Describe(text)`, `SetVoices(ids,names)` | Versions for copied results, and the voices to offer. Nothing about voices is fixed in the app |
+| `Take(ms)` | Wait for the next request: Id, Text, Voice and Silent |
 | `Begin(label,silent)` | Start speech that has no text request, such as speech to speech |
 | `Offer(id,samples,offset,count,ms)` | Hand over 24 kHz mono samples, any number at a time. Returns how many were taken, or -1 once the request was stopped |
 | `OfferPcm16(id,bytes,offset,count,ms)` | The same for 16-bit samples |
+| `Skip(id,reason)`, `Note(id,text)` | A piece that could not be spoken, and the generator's own figures for the result |
 | `Finish(id)`, `Fail(id,message)` | End the request |
 
 `Say(text)`, `Test(text)` and `Stop()` are the app's side and also work from a
@@ -246,6 +272,19 @@ makes, and lists any that are missing. It is a draft. It has run on a PC with
 the real front end and a stand-in for libcdsprpc.so, through 75 seconds of
 silence in one generator call, and gave back all shared memory. It has not run
 on a phone.
+
+Text can be typed, pasted or opened from a .txt file, up to 1,048,576
+characters. KokorokuLive.ps1 cuts text of more than about 200 characters at
+sentence ends, keeps a few pieces ahead of the generator, and passes over a
+piece the front end refuses. The app shows how many were skipped.
+
+Copy results puts the last 20 results on the clipboard with the device,
+conditions, generator and voice. The app sends nothing anywhere. The spoken
+text is left out, and words of it are removed from error messages. The Hexagon
+version is not read. It follows from the chip name.
+
+A generator offers voices with `-Voices`, an ordered dictionary of ids and
+names, and switches in the `-UseVoice` script when a request asks for another.
 
 What the figures cover: first sound runs from the request to the first samples
 handed to the audio stream, so the stream's own buffer (up to 4096 frames, 93 ms)
