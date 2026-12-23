@@ -3,6 +3,7 @@
 # runtime, with small stand-ins for the Android classes. Linux with a JDK.
 param([string] $JavaHome=$env:JAVA_HOME)
 $ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest   # as setup.ps1
 if (!$JavaHome) { $JavaHome=Split-Path (Split-Path ([IO.File]::ResolveLinkTarget((Get-Command javac).Source,$true).FullName)) }
 $script:RepositoryRoot=Split-Path $PSScriptRoot -Parent
 $script:LibDirectory=Join-Path $script:RepositoryRoot lib
@@ -14,6 +15,7 @@ foreach ($node in $tree.EndBlock.Statements) {
         ($node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -in '$script:Targets','$script:LibRootManifestPath','$script:LibRootManifestSha256')) { . ([scriptblock]::Create($node.Extent.Text)) }
 }
 Initialize-ExpressionKit
+$script:LibSourceManifest=$script:LibRestoreDirectory=$null
 $script:Target=$script:Targets.arm64
 $script:JniFunctionTable=Get-JniFunctionTable
 $folder=[IO.Directory]::CreateTempSubdirectory('back-handler-')

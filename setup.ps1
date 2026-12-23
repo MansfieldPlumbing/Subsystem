@@ -2348,7 +2348,7 @@ function Add-NativePeerMethods {
             $parameters += [Linq.Expressions.Expression]::Parameter($callback.Parameters[$index], "argument$index")
         }
         $handler = [Linq.Expressions.Expression]::Field($null, $field)
-        $returns = if ($callback.Return) { $callback.Return } else { [void] }
+        $returns = if ($callback['Return']) { $callback['Return'] } else { [void] }
         $nothing = [Linq.Expressions.Expression]::Default($returns)
         $body = [Linq.Expressions.Expression]::TryCatch(
             [Linq.Expressions.Expression]::Condition(
@@ -2363,7 +2363,7 @@ function Add-NativePeerMethods {
                     $nothing)),
                     [Linq.Expressions.Expression]::Catch([Exception], $nothing))))
         $parameterTypes = [type[]](@([IntPtr], [IntPtr]) + $callback.Parameters)
-        $actionType = if ($callback.Return) { [Func``6].MakeGenericType($parameterTypes + $returns) } else { [Action``5].MakeGenericType($parameterTypes) }
+        $actionType = if ($callback['Return']) { [Func``6].MakeGenericType($parameterTypes + $returns) } else { [Action``5].MakeGenericType($parameterTypes) }
         $receiver = Add-PersistedMethod $Owner ($callback.Name + 'Receiver') $publicStatic $returns $parameterTypes `
             $actionType $parameters $body
         $attribute = [Runtime.InteropServices.UnmanagedCallersOnlyAttribute]
