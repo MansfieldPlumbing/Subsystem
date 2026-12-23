@@ -883,7 +883,8 @@ $script:InputCallbacks = @()
 $script:AfterInput = $null
 $script:ClipIds = $null
 $script:PickIds = $null
-$script:PickDone = $null
+$script:PickDone = $script:PickRead = $null
+$script:PickLimit = 0
 $script:HapticIds = @{}
 $script:Audio = $null
 $script:KeyIds = $null
@@ -1123,11 +1124,9 @@ function ConvertFrom-TextBytes([byte[]] $Bytes) {
     catch [Text.DecoderFallbackException] { return [Text.Encoding]::Latin1.GetString($Bytes) }
 }
 
-function Open-AndroidTextDocument {
-    <# Shows Android's own file picker (Intent.ACTION_OPEN_DOCUMENT, text/plain) and returns at once.
-       OnComplete later gets 'document' and the text, or 'failed' and a reason. Cancelling calls nothing.
-       The picker grants access to the one file chosen. Needs no storage permission. Main thread only. #>
-    param([Parameter(Mandatory)][scriptblock] $OnComplete, [int] $MaximumBytes = 1048576)
+function Start-AndroidDocumentPicker([string] $Verb, [string] $MimeType, [string] $Title, [scriptblock] $OnPicked, [scriptblock] $OnComplete) {
+    # Shows Android's own picker and returns at once. OnPicked gets the result
+    # intent and returns what OnComplete is told. Cancelling calls nothing.
     $hostType = $null
     foreach ($assembly in [AppDomain]::CurrentDomain.GetAssemblies()) {
         $hostType = $assembly.GetType('Dev.MansfieldPlumbing.Pwsh.NativeHost')
@@ -1142,6 +1141,7 @@ function Open-AndroidTextDocument {
             Create = Get-JavaMethod $intent '<init>' '(Ljava/lang/String;)V'
             Category = Get-JavaMethod $intent 'addCategory' '(Ljava/lang/String;)Landroid/content/Intent;'
             Type = Get-JavaMethod $intent 'setType' '(Ljava/lang/String;)Landroid/content/Intent;'
+            Extra = Get-JavaMethod $intent 'putExtra' '(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;'
             Data = Get-JavaMethod $intent 'getData' '()Landroid/net/Uri;'
             Start = Get-JavaMethod $activity 'startActivityForResult' '(Landroid/content/Intent;I)V'
             Resolver = Get-JavaMethod $activity 'getContentResolver' '()Landroid/content/ContentResolver;'
@@ -1150,45 +1150,71 @@ function Open-AndroidTextDocument {
         }
     }
     $script:PickDone = $OnComplete
-    $script:PickLimit = $MaximumBytes
+    $script:PickRead = $OnPicked
     # Kept for the process: the receiver calls through this field.
     $hostType.GetField('OnActivityResultHandler').SetValue($null, [Action[int,int,IntPtr]]{
         param($request, $result, $data)
         if ($request -ne 0x4b31 -or !$script:PickDone) { return }
         $done = $script:PickDone; $script:PickDone = $null
         if ($result -ne -1 -or $data -eq [IntPtr]::Zero) { return }   # RESULT_OK is -1
-        try { $answer = @('document', (Read-AndroidDocument $data $script:PickLimit)) }
+        try { $answer = @(& $script:PickRead $data) }
         catch { $answer = @('failed', $_.Exception.GetBaseException().Message) }
         & $done @answer
     })
     $j = $script:Jni; $k = $script:PickIds
     $refs = [Collections.Generic.List[IntPtr]]::new()
     try {
-        $action = New-JavaString 'android.intent.action.OPEN_DOCUMENT'; $refs.Add($action)
+        $action = New-JavaString "android.intent.action.$Verb"; $refs.Add($action)
         $category = New-JavaString 'android.intent.category.OPENABLE'; $refs.Add($category)
-        $type = New-JavaString 'text/plain'; $refs.Add($type)
+        $type = New-JavaString $MimeType; $refs.Add($type)
         $intent = Invoke-JavaCall $j.NewObjectA $k.Intent $k.Create @([IntPtr]$action); $refs.Add($intent)
         $refs.Add((Invoke-JavaCall $j.CallObjectMethodA $intent $k.Category @([IntPtr]$category)))
         $refs.Add((Invoke-JavaCall $j.CallObjectMethodA $intent $k.Type @([IntPtr]$type)))
+        if ($Title) {
+            $name = New-JavaString 'android.intent.extra.TITLE'; $refs.Add($name)
+            $value = New-JavaString $Title; $refs.Add($value)
+            $refs.Add((Invoke-JavaCall $j.CallObjectMethodA $intent $k.Extra @([IntPtr]$name, [IntPtr]$value)))
+        }
         Invoke-JavaCall $j.CallVoidMethodA (Get-ActivityObject) $k.Start @([IntPtr]$intent, [int]0x4b31)
     }
     catch { $script:PickDone = $null; throw }
     finally { foreach ($ref in $refs) { Remove-JavaLocalRef $ref } }
 }
 
-function Read-AndroidDocument([IntPtr] $Intent, [int] $MaximumBytes) {
+function Open-AndroidTextDocument {
+    <# Shows Android's own file picker (Intent.ACTION_OPEN_DOCUMENT, text/plain) and returns at once.
+       OnComplete later gets 'document' and the text, or 'failed' and a reason. Cancelling calls nothing.
+       The picker grants access to the one file chosen. Needs no storage permission. Main thread only. #>
+    param([Parameter(Mandatory)][scriptblock] $OnComplete, [int] $MaximumBytes = 1048576)
+    $script:PickLimit = $MaximumBytes
+    Start-AndroidDocumentPicker OPEN_DOCUMENT 'text/plain' '' { param($data) 'document'; Read-AndroidDocument $data $script:PickLimit } $OnComplete
+}
+
+function Open-AndroidDocumentHandle([IntPtr] $Intent, [string] $Mode) {
+    # The file descriptor of a picked document. The caller owns it.
     $j = $script:Jni; $k = $script:PickIds
-    $uri = $resolver = $mode = $descriptor = [IntPtr]::Zero
+    $uri = $resolver = $access = $descriptor = [IntPtr]::Zero
     try {
         $uri = Invoke-JavaCall $j.CallObjectMethodA $Intent $k.Data
         if ($uri -eq [IntPtr]::Zero) { throw 'Android returned no file.' }
         $resolver = Invoke-JavaCall $j.CallObjectMethodA (Get-ActivityObject) $k.Resolver
-        $mode = New-JavaString 'r'
-        $descriptor = Invoke-JavaCall $j.CallObjectMethodA $resolver $k.Open @([IntPtr]$uri, [IntPtr]$mode)
+        $access = New-JavaString $Mode
+        $descriptor = Invoke-JavaCall $j.CallObjectMethodA $resolver $k.Open @([IntPtr]$uri, [IntPtr]$access)
         if ($descriptor -eq [IntPtr]::Zero) { throw 'The file could not be opened.' }
-        $handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr](Invoke-JavaCall $j.CallIntMethodA $descriptor $k.Detach), $true)
+        [int](Invoke-JavaCall $j.CallIntMethodA $descriptor $k.Detach)
     }
-    finally { foreach ($ref in $uri, $resolver, $mode, $descriptor) { Remove-JavaLocalRef $ref } }
+    finally { foreach ($ref in $uri, $resolver, $access, $descriptor) { Remove-JavaLocalRef $ref } }
+}
+
+function New-AndroidDocument {
+    <# Asks the user where to keep a new file (Intent.ACTION_CREATE_DOCUMENT). OnComplete later gets 'file' and
+       the number of an open, empty file, which the receiver must close, or 'failed' and a reason. #>
+    param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][scriptblock] $OnComplete, [string] $MimeType = 'audio/x-wav')
+    Start-AndroidDocumentPicker CREATE_DOCUMENT $MimeType $Name { param($data) 'file'; [string](Open-AndroidDocumentHandle $data 'rwt') } $OnComplete
+}
+
+function Read-AndroidDocument([IntPtr] $Intent, [int] $MaximumBytes) {
+    $handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr](Open-AndroidDocumentHandle $Intent 'r'), $true)
     $stream = [IO.FileStream]::new($handle, [IO.FileAccess]::Read, 1)
     try {
         $bytes = [byte[]]::new($MaximumBytes + 1); $count = 0
@@ -1702,7 +1728,7 @@ function Connect-AndroidSurface([IntPtr] $Window, [IntPtr] $Queue) {
 Export-ModuleMember -Function Connect-AndroidSurface, New-NativeFunction, Get-NativeExport, Write-AndroidLog, ConvertTo-ArgbColor,
     Get-SystemBarInsets, Register-InputHandler, Request-WindowDraw, Set-AndroidClipboard, Get-AndroidClipboard,
     Invoke-HapticFeedback, Register-LooperTimer, Start-LooperTimer, Stop-LooperTimer, New-AudioOutput, Open-AudioOutput, Write-AudioOutput, Close-AudioOutput,
-    Open-AndroidTextDocument, Get-AndroidDeviceSummary, Get-AndroidConditionSummary,
+    Open-AndroidTextDocument, New-AndroidDocument, Get-AndroidDeviceSummary, Get-AndroidConditionSummary,
     Open-AndroidEditor, Read-AndroidEditor, Close-AndroidEditor, Show-SoftKeyboard, Hide-SoftKeyboard, Get-KeyUnicode, Join-AndroidDeadKey, Get-AndroidTypeface, Get-AndroidSystemTypeface, Remove-AndroidTypeface,
     Add-CanvasPixels, Remove-CanvasPixels, Add-CanvasRoundRect, Add-CanvasCircle, Measure-CanvasText,
     Initialize-AndroidCanvas, Get-CanvasSize, Get-TextCell, Clear-Canvas, Add-CanvasRect, Add-CanvasText,

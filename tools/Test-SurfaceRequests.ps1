@@ -17,6 +17,7 @@ function global:Set-AndroidClipboard { param($Text) $global:log.Add("clipboard=$
 function global:Get-AndroidDeviceSummary { 'Phone: Test' }
 function global:Get-AndroidConditionSummary { throw 'no sensor' }
 function global:Open-AndroidTextDocument { param($OnComplete) $global:picked=$OnComplete }
+function global:New-AndroidDocument { param($Name,$OnComplete) $global:named=$Name; $global:picked=$OnComplete }
 function Assert-Log([string] $Expected) {
     $actual=$global:log -join '|'
     if ($actual -cne $Expected) { throw "Expected $Expected, got $actual" }
@@ -44,6 +45,10 @@ $global:log.Clear()
 $global:wants.Enqueue('open'); & $app.Draw $app.State 0 512 512
 & $global:picked 'document' 'from a file'
 Assert-Log 'document=from a file|draw'
+$global:wants.Enqueue("create`nMy words - Heart.wav"); & $app.Draw $app.State 0 512 512
+if ($global:named -cne 'My words - Heart.wav') { throw "Named $global:named" }
+& $global:picked 'file' '42'
+Assert-Log 'file=42|draw'
 foreach ($i in 1..20) { $global:wants.Enqueue('hide') }
 & $app.Draw $app.State 0 512 512
 if ($global:log.Count -gt 8) { throw 'One draw served requests without end' }

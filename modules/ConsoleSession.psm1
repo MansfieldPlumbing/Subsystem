@@ -107,13 +107,15 @@ function Invoke-SurfaceRequest($State) {
                 'copy' { Set-AndroidClipboard -Text $text; $app.Answer.Invoke('copied','') }
                 'device' { $app.Answer.Invoke('device',"App build: $($app.Labels.Method.Module.ModuleVersionId)`n$(Get-AndroidDeviceSummary)") }
                 'conditions' { $app.Answer.Invoke('conditions',(Get-AndroidConditionSummary)) }
-                'open' {
+                { $_ -cin 'open','create' } {
                     $answer=$app.Answer
-                    Open-AndroidTextDocument -OnComplete {
+                    $done={
                         param($result,$value)
                         $answer.Invoke($result,$value)
                         Request-WindowDraw
                     }.GetNewClosure()
+                    if ($kind -ceq 'open') { Open-AndroidTextDocument -OnComplete $done }
+                    else { New-AndroidDocument -Name $text -OnComplete $done }
                 }
                 default { throw "This host does not know '$kind'." }
             }

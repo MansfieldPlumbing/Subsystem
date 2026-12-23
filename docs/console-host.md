@@ -228,6 +228,7 @@ Back goes to `Key` as code 4 first.
 | `paste` | The clipboard as `insert` |
 | `copy` and text | `copied` |
 | `open` | Android's file picker for one text file, then its text as `document`. Nothing if the user goes back. Files over 1 MB are refused |
+| `create` and a name | The same picker for a new sound file, then the number of the open, empty file as `file`. The app closes it |
 | `device` | App build, phone model, chip, Android and runtime versions. No serial number, account or name |
 | `conditions` | Thermal state and processor clocks at that moment |
 
@@ -281,6 +282,12 @@ Text can be typed, pasted or opened from a .txt file, up to 1,048,576
 characters. KokorokuLive.ps1 cuts text of more than about 200 characters at
 sentence ends, keeps a few pieces ahead of the generator, and passes over a
 piece the front end refuses. The app shows how many were skipped.
+
+Save audio asks for a place and a name, then speaks the text into a WAV file
+(24 kHz mono, 16 bits) as fast as the generator goes, without playing it. That
+stops speech in progress. Samples go straight to the file, so length costs no
+memory, up to the format's limit just under 25 hours. A save that is stopped or
+fails keeps what arrived as a playable file.
 
 Copy results puts the last 20 results on the clipboard with the device,
 conditions, generator and voice. The app sends nothing anywhere. The spoken

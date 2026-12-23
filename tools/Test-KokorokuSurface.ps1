@@ -304,6 +304,55 @@ $wide = Show-Screen 'wide' 1138 512; Assert-That ($wide[400*1138+1000] -ne $wide
 [void](Show-Frame 'small')
 'PASS the app fills tall, wide and keyboard-shortened screens, and Settings, Workspace and Back lead out'
 
+# Saving. A real file handle, as Android gives one. The file must hold exactly
+# the samples that arrived, also when stopped, and an unwritable one must fail.
+$folder = [IO.Directory]::CreateTempSubdirectory('kokoroku-save-')
+function Open-Save([string] $Name,[IO.FileAccess] $Access='ReadWrite') {
+    # The app owns and closes the handle, so it gets one this script lets go of.
+    $handle = [IO.File]::OpenHandle((Join-Path $folder.FullName $Name),'OpenOrCreate',$Access,'ReadWrite')
+    $number = [int]$handle.DangerousGetHandle(); $handle.SetHandleAsInvalid()
+    $app.Answer('file',"$number")
+}
+function Read-Save([string] $Name) {
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $folder.FullName $Name)); $text = [Text.Encoding]::ASCII
+    Assert-That ($text.GetString($bytes,0,4) -ceq 'RIFF' -and $text.GetString($bytes,8,8) -ceq 'WAVEfmt ' -and [BitConverter]::ToInt32($bytes,24) -eq 24000 -and [BitConverter]::ToInt32($bytes,28) -eq 48000) 'Not a 24 kHz mono WAV file'
+    Assert-That ([BitConverter]::ToInt32($bytes,4) -eq $bytes.Length-8 -and [BitConverter]::ToInt32($bytes,40) -eq $bytes.Length-44) 'The WAV sizes are wrong'
+    return ,[byte[]]$bytes[44..($bytes.Length-1)]
+}
+try {
+    $app.Text = "Don't stop: the `u{201C}rain/harbor`u{201D} had stopped by the time we reached it."
+    Use-Button 250 400; $want = $app.Request()
+    Assert-That ($want -ceq "create`nDont stop the rain harbor had stopped - Second.wav") "Asked for $want"
+    Assert-That (!$link.Active) 'Saving started before a place was picked'
+    $app.Text = 'Changed meanwhile'; Open-Save 'all.wav'; $request = $link.Take(0)
+    Assert-That ($request.Filed -and $request.Silent -and $request.Text.StartsWith("Don't stop")) 'The wrong text was saved'
+    $sound = [byte[]]::new(300000); [Random]::new(7).NextBytes($sound); for ($i=0; $i -lt $sound.Length; $i+=2) { if ([BitConverter]::ToInt16($sound,$i) -eq -32768) { $sound[$i] = 1 } }
+    $sent = 0; foreach ($count in 1,7,33000,60000,56992) { Assert-That ($link.OfferPcm16($request.Id,$sound,$sent,$count,0) -eq $count) 'A piece was refused'; $sent += $count }
+    $link.Finish($request.Id); [void](Show-Screen 'saved' 512 1080)
+    Assert-That (!$link.Active -and $null -eq $link.File -and [Linq.Enumerable]::SequenceEqual([byte[]](Read-Save 'all.wav'),$sound)) 'The file differs from the speech'
+    $app.Input(7); [void]$app.Request(); Open-Save 'part.wav'; $request = $link.Take(0); [void]$link.OfferPcm16($request.Id,$sound,0,5000,0); $link.Stop()
+    Assert-That ((Read-Save 'part.wav').Length -eq 10000) 'A stopped save lost its samples'
+    $app.Input(7); [void]$app.Request(); $app.Text = ''; $app.Saving = ''; Open-Save 'none.wav'; Assert-That (!$link.Active) 'Nothing was saved as something'
+    $app.Text = 'Again'; $app.Input(7); [void]$app.Request()
+    if ($IsLinux) {
+        Assert-That (!$link.Save('Again',[IO.FileStream]::new('/dev/full','Open','ReadWrite')) -and !$link.Active -and $link.Failure.StartsWith('Could not write the file')) 'A full disk went unnoticed at the start'
+    }
+    $lost = [IO.FileStream]::new((Join-Path $folder.FullName 'lost.wav'),'Create'); Assert-That ($link.Save('Again',$lost)) 'Saving did not start'
+    $lost.SafeFileHandle.Dispose()
+    $request = $link.Take(0); $took = $link.OfferPcm16($request.Id,$sound,0,40000,0)
+    Assert-That ($took -eq -1 -and !$link.Active -and $link.Failure.StartsWith('Could not write the file')) "A file lost part way went unnoticed: $took '$($link.Failure)'"
+    # The size limit, without writing 4 GB: the counter is set near it.
+    [void]$link.Save('Long',[IO.FileStream]::new((Join-Path $folder.FullName 'long.wav'),'Create')); $request = $link.Take(0); $link.Headed = $link.Released = $link.Written = 2147483600
+    Assert-That ($link.OfferPcm16($request.Id,$sound,0,1000,0) -eq -1 -and $link.Failure -match '24 hours') 'The WAV limit was passed'
+    # Cost at speed: 400 s of speech.
+    [void]$link.Save('Fast',[IO.FileStream]::new((Join-Path $folder.FullName 'fast.wav'),'Create')); $request = $link.Take(0); $block = [float[]]::new(24000)
+    $clock = [Diagnostics.Stopwatch]::StartNew(); foreach ($i in 1..400) { [void]$link.Offer($request.Id,$block,0,24000,0) }; $link.Finish($request.Id); $filed = $clock.Elapsed.TotalMilliseconds
+    [void]$link.Test('Fast'); $request = $link.Take(0); $clock.Restart(); foreach ($i in 1..400) { [void]$link.Offer($request.Id,$block,0,24000,0) }; $link.Finish($request.Id)
+    $extra = $filed-$clock.Elapsed.TotalMilliseconds
+}
+finally { $folder.Delete($true); [void](Show-Screen 'last' 512 512) }
+"PASS saved WAV files hold exactly the speech, whole or stopped; a full disk and the size limit are reported; writing costs $([Math]::Round($extra/400,2)) ms per second of speech"
+
 # Voices are whatever the generator supplies.
 $link.SetVoices([string[]]@(1..9 | ForEach-Object { "v$_" }),[string[]]@(1..9 | ForEach-Object { "Voice $_" }))
 $app.Input(5); $app.Pointer(0,0,100,300,0); $app.Pointer(2,0,100,40,0); $app.Pointer(1,0,100,40,0); [void](Show-Frame 'voices')

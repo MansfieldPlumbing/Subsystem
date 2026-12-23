@@ -15,6 +15,8 @@ class KokorokuRequest {
     # A speed test discards the samples as they arrive, so playback cannot
     # hold the generator back.
     [bool] $Silent
+    # The samples go to a sound file as they arrive.
+    [bool] $Filed
 }
 
 class KokorokuLink {
@@ -55,6 +57,12 @@ class KokorokuLink {
     [float[]] $Ring
     [long] $Written
     [long] $Released
+
+    # The file being written: 24 kHz mono PCM16 WAV, never held in memory. The
+    # file is closed with whatever arrived however the request ends.
+    [IO.FileStream] $File
+    [byte[]] $FileBytes
+    [long] $Headed
 
     [long] $RequestedAt
     [long] $FirstArrivalAt
@@ -150,6 +158,7 @@ class KokorokuLink {
             if ($this.Active -and !$this.Ended) { $this.Failure = 'The generator disconnected' }
             $this.Generator = ''
             $this.Active = $false
+            $this.CloseFile()
             $this.Log()
             $this.Request = $null
             [Threading.Monitor]::PulseAll($this.Gate)
@@ -201,6 +210,7 @@ class KokorokuLink {
             if ($take -eq 0) { return 0 }
             [bool] $silent = $this.Request.Silent
             [int] $at = [int]($this.Written % $this.Ring.Length)
+            if ($null -ne $this.File -and !$this.Store($Samples,$Offset,$take)) { return -1 }
             for ([int] $i=0;$i -lt $take;$i++) {
                 [float] $value = $Samples[$Offset+$i]
                 if (![float]::IsFinite($value)) { throw [ArgumentException]::new('The generator returned a sample that is not a number') }
@@ -242,6 +252,7 @@ class KokorokuLink {
         try {
             if (!$this.Owns($Id)) { return }
             $this.Ended = $true
+            $this.CloseFile()
             if ($this.Request.Silent -or $this.Written -eq 0) { $this.Active = $false }
         }
         finally { [Threading.Monitor]::Exit($this.Gate) }
@@ -253,6 +264,7 @@ class KokorokuLink {
             if (!$this.Owns($Id)) { return }
             $this.Failure = $Message
             $this.Active = $false
+            $this.CloseFile()
         }
         finally { [Threading.Monitor]::Exit($this.Gate) }
     }
@@ -261,6 +273,22 @@ class KokorokuLink {
 
     [bool] Say([string] $Text) { return $this.Ask($Text,$false) }
     [bool] Test([string] $Text) { return $this.Ask($Text,$true) }
+
+    # Speaks into a file as fast as it can be made, unheard. The link closes
+    # the file, also when it cannot start.
+    [bool] Save([string] $Text,[IO.FileStream] $To) {
+        [Threading.Monitor]::Enter($this.Gate)
+        try {
+            if (!$To.CanSeek -or $this.Generator.Length -eq 0 -or [string]::IsNullOrWhiteSpace($Text)) { $To.Dispose(); return $false }
+            $this.Open($Text,$true)
+            $this.Request.Filed = $true
+            $this.File = $To
+            $this.Headed = 0L
+            $this.FileBytes = [byte[]]::new(65536)
+            return $this.Head()
+        }
+        finally { [Threading.Monitor]::Exit($this.Gate) }
+    }
 
     [bool] Ask([string] $Text,[bool] $Silent) {
         [Threading.Monitor]::Enter($this.Gate)
@@ -279,6 +307,67 @@ class KokorokuLink {
     }
 
     # ---- The caller of everything below holds Gate.
+
+    # Writes the WAV header for the samples so far and returns to the end.
+    [bool] Head() {
+        [byte[]] $header = [byte[]]@(82,73,70,70,0,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,192,93,0,0,128,187,0,0,2,0,16,0,100,97,116,97,0,0,0,0)
+        [long] $size = 2L*$this.Written
+        for ([int] $i=0;$i -lt 4;$i++) {
+            $header[4+$i] = [byte]((($size+36L) -shr (8*$i)) -band 255L)
+            $header[40+$i] = [byte](($size -shr (8*$i)) -band 255L)
+        }
+        try {
+            $this.File.Position = 0L
+            $this.File.Write($header,0,44)
+            $this.File.Position = 44L+$size
+            $this.Headed = $this.Written
+            return $true
+        }
+        catch { return $this.Unwritten($_.Exception.Message) }
+    }
+
+    [bool] Unwritten([string] $Reason) {
+        $this.Failure = 'Could not write the file: '+$Reason
+        $this.Active = $false
+        [IO.FileStream] $broken = $this.File
+        $this.File = $null
+        try { if ($null -ne $broken) { $broken.Dispose() } }
+        catch { return $false }
+        return $false
+    }
+
+    [bool] Store([float[]] $Samples,[int] $Offset,[int] $Count) {
+        # The format counts its bytes in 32 bits: a little under 25 hours.
+        if (2L*($this.Written+$Count) -gt 4294967258L) {
+            $this.Failure = 'The file is full at 24 hours of speech'
+            $this.Active = $false
+            $this.CloseFile()
+            return $false
+        }
+        # A header now and then, so the file plays even if the app is killed.
+        if ($this.Written-$this.Headed -gt 14400000L -and !$this.Head()) { return $false }
+        try {
+            [int] $used = 0
+            for ([int] $i=0;$i -lt $Count;$i++) {
+                [int] $value = [int][Math]::Round([Math]::Clamp([double]$Samples[$Offset+$i],-1.0,1.0)*32767.0)
+                $this.FileBytes[$used] = [byte]($value -band 255)
+                $this.FileBytes[$used+1] = [byte](($value -shr 8) -band 255)
+                $used += 2
+                if ($used -eq $this.FileBytes.Length) { $this.File.Write($this.FileBytes,0,$used); $used = 0 }
+            }
+            if ($used -gt 0) { $this.File.Write($this.FileBytes,0,$used) }
+            return $true
+        }
+        catch { return $this.Unwritten($_.Exception.Message) }
+    }
+
+    [void] CloseFile() {
+        if ($null -eq $this.File -or !$this.Head()) { return }
+        [IO.FileStream] $done = $this.File
+        $this.File = $null
+        try { $done.Dispose() }
+        catch { $this.Failure = 'Could not write the file: '+$_.Exception.Message }
+    }
 
     [void] Open([string] $Text,[bool] $Silent) {
         $this.Cancel()
@@ -316,6 +405,7 @@ class KokorokuLink {
     [void] Cancel() {
         if (!$this.Active) { return }
         $this.Active = $false
+        $this.CloseFile()
         $this.StoppedId = 0
         # Only a generator that is still working has anything to stop.
         if ($this.Taken -and !$this.Ended) {
@@ -332,6 +422,7 @@ class KokorokuLink {
         $this.LoggedId = $this.Request.Id
         [string] $kind = 'Speech'
         if ($this.Request.Silent) { $kind = 'Speed test' }
+        if ($this.Request.Filed) { $kind = 'Saved audio' }
         [string] $line = $kind+', voice '+$this.Request.Voice+', '+$this.Request.Text.Length.ToString([Globalization.CultureInfo]::InvariantCulture)+' characters'
         if ($this.Written -gt 0L) {
             [double] $speech = $this.Written/[double][KokorokuLink]::Rate
@@ -696,6 +787,8 @@ class Surface {
     [bool] $Copying
     [string] $Device
     [string] $Conditions
+    # The text to save once the person has picked a place for it.
+    [string] $Saving
 
     # The text screen. Lines holds where each wrapped line starts.
     [int] $Caret
@@ -723,6 +816,7 @@ class Surface {
         $this.Device = ''
         $this.Conditions = ''
         $this.Preedit = ''
+        $this.Saving = ''
         $this.Wide = 512
         $this.Samples = [string[]]@(
             'Hello. This voice is being made on this phone, right now, with nothing sent to the cloud.',
@@ -733,7 +827,7 @@ class Surface {
         $this.Text = $this.Samples[0]
     }
 
-    [string[]] Labels() { return [string[]]@('Kokoroku','Speak','Stop','Speed test','Text','Voice','Copy results') }
+    [string[]] Labels() { return [string[]]@('Kokoroku','Speak','Stop','Speed test','Text','Voice','Copy results','Save audio') }
 
     [void] Input([int] $Command) {
         if ($Command -le 0) { return }
@@ -752,6 +846,31 @@ class Surface {
             $this.Copying = $true
             $this.Wants.Enqueue('conditions')
         }
+        elseif ($Command -eq 7) {
+            if (!$this.Hosted) { $this.Notice = 'Use Open in tab to save audio'; return }
+            if ($this.Link.Generator.Length -eq 0) { $this.Notice = 'There is no generator to speak'; return }
+            $this.Leave(0)
+            if ([string]::IsNullOrWhiteSpace($this.Text)) { $this.Notice = 'There is no text to speak'; return }
+            $this.Saving = $this.Text
+            $this.Wants.Enqueue('create'+[string][char]10+$this.FileName())
+        }
+    }
+
+    # The first words and the voice, in letters every file system takes.
+    [string] FileName() {
+        [string] $name = ''
+        for ([int] $i=0;$i -lt $this.Text.Length -and $name.Length -lt 48;$i++) {
+            [char] $letter = $this.Text[$i]
+            if ([char]::IsLetterOrDigit($letter)) { $name += $letter.ToString() }
+            elseif ([int]$letter -eq 39 -or [int]$letter -eq 8217) { continue }
+            elseif ($name.Length -gt 0 -and $name[$name.Length-1] -ne [char]' ') {
+                if ($name.Length -ge 32) { break }
+                $name += ' '
+            }
+        }
+        $name = $name.Trim()
+        if ($name.Length -eq 0) { $name = 'Kokoroku' }
+        return $name+' - '+$this.Link.VoiceNames[$this.Link.Chosen]+'.wav'
     }
 
     [void] Begin([bool] $Silent) {
@@ -793,6 +912,13 @@ class Surface {
         elseif ($Kind -ceq 'failed') {
             $this.Copying = $false
             $this.Notice = [Surface]::Tidy($Value).Replace([char]10,[char]32)
+        }
+        elseif ($Kind -ceq 'file') {
+            # An open file, as its number. It is this app's to close.
+            [IO.FileStream] $to = [IO.FileStream]::new([Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]::new([int]::Parse($Value)),$true),[IO.FileAccess]::Write,65536)
+            [bool] $begun = $this.Link.Save($this.Saving,$to)
+            $this.Saving = ''
+            if (!$begun -and $this.Link.Failure.Length -eq 0) { $this.Notice = 'That place cannot be saved to. Pick one on the phone.' }
         }
         elseif ($this.Screen -ne 1) { return }
         elseif ($Kind -ceq 'insert') { $this.Insert($Value) }
@@ -872,7 +998,7 @@ class Surface {
 
     [int] Row([int] $Which) {
         if ($this.Screen -eq 2) { return $Which }
-        if (($this.Screen -eq 0) -eq ($Which -eq 0)) { return 2 }
+        if ($this.Screen -eq 1 -and $Which -eq 1) { return 2 }
         return 3
     }
 
@@ -886,7 +1012,7 @@ class Surface {
         [double] $row = $this.Wide-40.0
         if ($X -lt 20.0 -or $X -ge 20.0+$row) { return 0 }
         # The text on the main screen opens the text screen.
-        if ($this.Screen -eq 0 -and $Y -ge $this.ParagraphTop()-6.0 -and $Y -lt 364.0+$this.Drop) { return 3 }
+        if ($this.Screen -eq 0 -and $Y -ge $this.ParagraphTop()-6.0 -and $Y -lt 364.0+$this.Drop) { return 4 }
         [int] $top = $this.Row(0)
         [int] $bottom = $this.Row(1)
         if ($Y -ge 372.0+$this.Drop -and $Y -lt 428.0+$this.Drop -and $top -gt 0) { return 1+[Math]::Min($top-1,[int][Math]::Floor(($X-20.0)*$top/$row)) }
@@ -904,8 +1030,8 @@ class Surface {
         if ($Button -eq 11) { $this.Wants.Enqueue('settings'); return }
         if ($Button -eq 12) { $this.Wants.Enqueue('workspace'); return }
         if ($this.Screen -eq 0) {
-            if ($Button -eq 1) { $this.Input(1) }
-            else { $this.Input($Button+1) }
+            if ($Button -eq 2) { $this.Input(7) }
+            else { $this.Input($Button) }
             return
         }
         $this.Notice = ''
@@ -1007,7 +1133,7 @@ class Surface {
     }
 
     # Space or Enter speaks and stops, S tests speed, T opens the text, V the
-    # voices and C copies the results. Keys it leaves alone arrive as text.
+    # voices, C copies the results and W saves the audio. Keys it leaves alone arrive as text.
     [bool] Key([int] $Code,[int] $Action,[int] $Meta) {
         # Android's Back leaves the text and the voices, then the app.
         if ($Code -eq 4) {
@@ -1020,12 +1146,13 @@ class Surface {
             if ($Action -eq 0) { $this.Leave(0) }
             return $true
         }
-        if ($Code -ne 62 -and $Code -ne 66 -and $Code -ne 47 -and $Code -ne 48 -and $Code -ne 50 -and $Code -ne 31) { return $false }
+        if ($Code -ne 62 -and $Code -ne 66 -and $Code -ne 47 -and $Code -ne 48 -and $Code -ne 50 -and $Code -ne 31 -and $Code -ne 51) { return $false }
         if ($Action -ne 0) { return $true }
         if ($Code -eq 47) { $this.Input(3) }
         elseif ($Code -eq 48) { $this.Input(4) }
         elseif ($Code -eq 50) { $this.Input(5) }
         elseif ($Code -eq 31) { $this.Input(6) }
+        elseif ($Code -eq 51) { $this.Input(7) }
         elseif ($this.Link.Active) { $this.Input(2) }
         else { $this.Input(1) }
         return $true
@@ -1231,7 +1358,7 @@ class Surface {
                 if ($this.Screen -eq 0 -and $index -eq 0) { $fill = [Surface]::Accent }
                 [int] $color = [Surface]::Paper
                 if ($fill -eq [Surface]::Accent) { $color = [Surface]::Night }
-                if ($this.Screen -eq 0 -and $index -lt 2 -and !$CanSpeak) { $fill = [Surface]::Panel; $color = [Surface]::Faint }
+                if ($this.Screen -eq 0 -and $index -lt 3 -and !$CanSpeak) { $fill = [Surface]::Panel; $color = [Surface]::Faint }
                 if ($this.Pressed -eq $index+1) { $fill = [Surface]::Faint; $color = [Surface]::Paper }
                 $this.Ink.Box($left,372+$this.Drop+64*$which,$right-$left,56,$fill)
                 [string] $name = $Names[$index]
@@ -1336,6 +1463,7 @@ class Surface {
                 if ($this.Link.StopSeenAt -gt 0L) {
                     $big = [Surface]::Number([KokorokuLink]::Milliseconds($this.Link.StoppedAt,$this.Link.StopSeenAt),'F0')+' ms'
                     $caption = 'from Stop until the generator stopped'
+                    if ($request.Filed) { $detail = 'The file has '+[Surface]::Number($this.Link.Written/[double][KokorokuLink]::Rate,'F1')+' s of speech' }
                 }
                 else { $running = $true }
             }
@@ -1351,6 +1479,10 @@ class Surface {
                     $caption = 'real time, from tap to last sample'
                     if ($running) { $caption = 'real time so far' }
                     $detail = [Surface]::Number($speech,'F1')+' s of speech in '+[Surface]::Number($elapsed,'F0')+' ms, silent'
+                    if ($request.Filed) {
+                        $detail = [Surface]::Number($speech,'F1')+' s of speech written'
+                        if (!$running) { $caption = 'Audio saved' }
+                    }
                 }
                 elseif (!$running) { $caption = 'The generator returned no sound' }
             }
@@ -1406,7 +1538,7 @@ class Surface {
         [double] $until = $this.ParagraphTop()-14.0
         $this.Wave($low,$high,($from+$until)*0.5,($until-$from)*0.5-4.0)
         $this.Paragraph($words,$this.ParagraphTop(),$this.ParagraphRows())
-        [string[]] $names = [string[]]@('Speak','Speed test','Text',('Voice: '+$voice),'Copy results')
+        [string[]] $names = [string[]]@('Speak','Save audio','Speed test','Text',('Voice: '+$voice),'Copy results')
         if ($running) { $names[0] = 'Stop' }
         $this.Buttons($names,($source.Length -gt 0))
         return $running
