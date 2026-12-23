@@ -253,6 +253,12 @@ is not included. Stop runs from the touch to the generator's next call. The
 speed test plays nothing, takes samples as fast as they come, and divides the
 seconds of speech by the time from the request to the last sample.
 
+The waveform is drawn from the samples handed to the audio stream, one column
+per 4 ms, on a square root scale. It follows the clock from the first batch, so
+it does not run ahead by the stream's buffer. The phone's own output delay is
+not known to the app and not corrected. In a speed test a column is 200 ms of
+the speech received so far.
+
 `tools/Test-KokorokuSurface.ps1 -PscPath ../PSC/PSC.ps1` checks all of this with
 a test tone. It says nothing about the phone or the generator.
 

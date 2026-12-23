@@ -41,17 +41,24 @@ class KokorokuLink {
     [long] $StoppedAt
     [long] $StopSeenAt
 
-    [float[]] $Meter
-    [int] $MeterNext
-    [float] $MeterPeak
-    [int] $MeterCount
+    # The waveform: lowest and highest sample of each column. Column numbers
+    # count from the start of the request, 4 ms each, or 200 ms in a speed test.
+    static [int] $Spoken = 96
+    static [int] $Tested = 4800
+    [float[]] $Lows
+    [float[]] $Highs
+    [long] $Columns
+    [float] $Low
+    [float] $High
+    [int] $Counted
 
     KokorokuLink() {
         $this.Gate = [object]::new()
         $this.Generator = ''
         $this.Failure = ''
         $this.Ring = [float[]]::new(12*24000)
-        $this.Meter = [float[]]::new(64)
+        $this.Lows = [float[]]::new(1024)
+        $this.Highs = [float[]]::new(1024)
     }
 
     static [double] Milliseconds([long] $From,[long] $To) {
@@ -129,7 +136,7 @@ class KokorokuLink {
             for ([int] $i=0;$i -lt $take;$i++) {
                 [float] $value = $Samples[$Offset+$i]
                 if (![float]::IsFinite($value)) { throw [ArgumentException]::new('The generator returned a sample that is not a number') }
-                if ($silent) { $this.Measure($value,24000) }
+                if ($silent) { $this.Measure($value,[KokorokuLink]::Tested) }
                 else {
                     $this.Ring[$at] = $value
                     $at++
@@ -220,9 +227,10 @@ class KokorokuLink {
         $this.Released = 0L
         $this.FirstPlayedAt = 0L
         $this.LastArrivalAt = 0L
-        [Array]::Clear($this.Meter,0,$this.Meter.Length)
-        $this.MeterPeak = 0.0
-        $this.MeterCount = 0
+        $this.Columns = 0L
+        $this.Low = 0.0
+        $this.High = 0.0
+        $this.Counted = 0
         $this.RequestedAt = [Diagnostics.Stopwatch]::GetTimestamp()
         [Threading.Monitor]::PulseAll($this.Gate)
     }
@@ -252,13 +260,17 @@ class KokorokuLink {
     [int] Room() { return [int]($this.Ring.Length-($this.Written-$this.Released)) }
 
     [void] Measure([float] $Value,[int] $Span) {
-        $this.MeterPeak = [Math]::Max($this.MeterPeak,[Math]::Abs($Value))
-        $this.MeterCount++
-        if ($this.MeterCount -lt $Span) { return }
-        $this.Meter[$this.MeterNext] = $this.MeterPeak
-        $this.MeterNext = ($this.MeterNext+1) % $this.Meter.Length
-        $this.MeterPeak = 0.0
-        $this.MeterCount = 0
+        if ($Value -lt $this.Low) { $this.Low = $Value }
+        if ($Value -gt $this.High) { $this.High = $Value }
+        $this.Counted++
+        if ($this.Counted -lt $Span) { return }
+        [int] $at = [int]($this.Columns % $this.Lows.Length)
+        $this.Lows[$at] = $this.Low
+        $this.Highs[$at] = $this.High
+        $this.Columns++
+        $this.Low = 0.0
+        $this.High = 0.0
+        $this.Counted = 0
     }
 }
 
@@ -335,7 +347,7 @@ class KokorokuPlayer {
                 $this.Phase += 80
                 if ($this.Phase -ge 147) {
                     $this.Phase -= 147
-                    $Link.Measure($Link.Ring[[int]($this.Position % $size)],1200)
+                    $Link.Measure($Link.Ring[[int]($this.Position % $size)],[KokorokuLink]::Spoken)
                     $this.Position++
                 }
             }
@@ -492,6 +504,10 @@ class Surface {
     [int] $Chosen
     [int] $Pressed
     [double] $Unheard
+    # What the speaker is taken to have reached, in samples of request HeardId.
+    [int] $HeardId
+    [double] $Heard
+    [long] $HeardAt
 
     Surface() {
         $this.Link = [KokorokuLink]::Current
@@ -559,6 +575,47 @@ class Surface {
         return $this.Player.Read($this.Link,$Samples,$MaxFrames)
     }
 
+    # Samples are handed over in batches up to 6144 frames ahead of the speaker:
+    # the host's stream holds 4096 and the host itself 2048. So the waveform
+    # follows the clock from the first batch, waits when sound runs out, and is
+    # never further behind than those batches. The caller holds the link's gate.
+    [long] Follow() {
+        [KokorokuLink] $from = $this.Link
+        if ($null -eq $from.Request) { return 0L }
+        if ($from.Request.Silent) { return $from.Columns }
+        if ($from.FirstPlayedAt -eq 0L) { return 0L }
+        if ($this.HeardId -ne $from.Request.Id) {
+            $this.HeardId = $from.Request.Id
+            $this.Heard = 0.0
+            $this.HeardAt = $from.FirstPlayedAt
+        }
+        [long] $now = [Diagnostics.Stopwatch]::GetTimestamp()
+        if ($from.Active -and $this.Player.Id -eq $this.HeardId) {
+            [double] $given = [double]$this.Player.Position
+            $this.Heard += [KokorokuLink]::Milliseconds($this.HeardAt,$now)*[KokorokuLink]::Rate/1000.0
+            $this.Heard = [Math]::Clamp($this.Heard,[Math]::Max(0.0,$given-3344.0),$given)
+        }
+        $this.HeardAt = $now
+        return [Math]::Min($from.Columns,[long][Math]::Floor($this.Heard/[KokorokuLink]::Spoken))
+    }
+
+    # One column per pixel, newest at the right. The square root scale keeps
+    # quiet speech visible, so heights compare loudness only roughly.
+    [void] Wave([float[]] $Low,[float[]] $High,[double] $Middle,[double] $Reach) {
+        [int] $count = $Low.Length
+        for ([int] $i=0;$i -lt $count;$i++) {
+            [double] $top = $Middle-0.7-[Math]::Sqrt([Math]::Min(1.0,[double]$High[$i]))*$Reach
+            [double] $bottom = $Middle+0.7+[Math]::Sqrt([Math]::Min(1.0,-[double]$Low[$i]))*$Reach
+            # Older sound fades towards the left.
+            [double] $light = 0.25+0.75*($i+1)/$count
+            [int] $last = [int][Math]::Ceiling($bottom)
+            for ([int] $y=[int][Math]::Floor($top);$y -lt $last;$y++) {
+                [double] $cover = [Math]::Min($bottom,$y+1.0)-[Math]::Max($top,[double]$y)
+                $this.Ink.Blend($y*$this.Ink.Width+24+$i,[Surface]::Accent,$cover*$light)
+            }
+        }
+    }
+
     static [string] Number([double] $Value,[string] $Format) {
         return $Value.ToString($Format,[Globalization.CultureInfo]::InvariantCulture)
     }
@@ -590,7 +647,8 @@ class Surface {
         [int] $color = [Surface]::Paper
         [bool] $running = $false
         [bool] $testing = $false
-        [float[]] $bars = [float[]]::new($this.Link.Meter.Length)
+        [float[]] $low = [float[]]::new(464)
+        [float[]] $high = [float[]]::new(464)
         [Threading.Monitor]::Enter($this.Link.Gate)
         try {
             # Leave the processor to the generator during a speed test.
@@ -600,7 +658,13 @@ class Surface {
             [KokorokuRequest] $request = $this.Link.Request
             if ($null -ne $request) { $testing = $request.Silent }
             if ($running) { $text = $request.Text }
-            for ([int] $i=0;$i -lt $bars.Length;$i++) { $bars[$i] = $this.Link.Meter[($this.Link.MeterNext+$i) % $bars.Length] }
+            [long] $column = $this.Follow()-$low.Length
+            for ([int] $i=0;$i -lt $low.Length;$i++) {
+                if ($column+$i -lt 0L) { continue }
+                [int] $slot = [int](($column+$i) % $this.Link.Lows.Length)
+                $low[$i] = $this.Link.Lows[$slot]
+                $high[$i] = $this.Link.Highs[$slot]
+            }
             if ($this.Link.Failure.Length -gt 0) {
                 $caption = 'Stopped by a problem'
                 $detail = $this.Link.Failure
@@ -656,21 +720,18 @@ class Surface {
         $this.Ink.Pixels = $Pixels
         $this.Ink.Width = $Width
         $this.Ink.Height = $Height
-        $this.Ink.Text('Kokoroku',24.0,24.0,3.0,1.6,[Surface]::Paper)
+        # The host already shows the app's name above the surface.
         if ($source.Length -gt 0) {
             [double] $room = $this.Ink.Measure($source,2.0)
-            $this.Ink.Text($source,488.0-$room,30.0,2.0,0.85,[Surface]::Faint)
+            $this.Ink.Text($source,488.0-$room,20.0,2.0,0.85,[Surface]::Faint)
         }
-        if ($big.Length -gt 0) { $this.Ink.Centered($big,256.0,82.0,13.0,5.5,[Surface]::Accent) }
-        [double] $line = 186.0
-        if ($big.Length -eq 0) { $line = 118.0 }
+        if ($big.Length -gt 0) { $this.Ink.Centered($big,256.0,50.0,13.0,5.5,[Surface]::Accent) }
+        [double] $line = 150.0
+        if ($big.Length -eq 0) { $line = 92.0 }
         $this.Ink.Centered($caption,256.0,$line,2.4,1.1,$color)
         if ($detail.Length -gt 0) { $this.Ink.Centered($detail,256.0,$line+27.0,2.0,0.85,[Surface]::Faint) }
-        for ([int] $i=0;$i -lt $bars.Length;$i++) {
-            [double] $reach = [Math]::Min(1.0,$bars[$i])*34.0
-            $this.Ink.Line(28.0+$i*7.24,280.0-$reach,28.0+$i*7.24,280.0+$reach,1.6,[Surface]::Accent)
-        }
-        $this.Paragraph($text,340,3)
+        $this.Wave($low,$high,264.0,62.0)
+        $this.Paragraph($text,344,3)
         [string[]] $names = [string[]]@('Speak','Speed test','Next text')
         if ($running) { $names[0] = 'Stop' }
         for ([int] $i=0;$i -lt 3;$i++) {

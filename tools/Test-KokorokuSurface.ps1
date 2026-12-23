@@ -115,6 +115,31 @@ $app.Pointer(3,-1,0,0,0)
 Assert-That (!$link.Active) 'Closing the view left speech running'
 'PASS stop and interruption take effect at the next call and leak no sound'
 
+# The waveform: silence, a loud stretch and silence again must be drawn where
+# they were played, and must not run ahead of the speaker.
+function Get-WaveHeight {
+    [void](Show-Frame 'wave')
+    $heights = [int[]]::new(464)
+    for ($x=0; $x -lt 464; $x++) { for ($y=195; $y -lt 334; $y++) { if ($pixels[$y*512+24+$x] -ne -15789805) { $heights[$x]++ } } }
+    return ,$heights
+}
+[void]$link.Say('wave'); $request = $link.Take(0)
+$shape = [float[]]::new(24000); [Array]::Copy($tone,0,$shape,9600,4800)
+[void]$link.Offer($request.Id,$shape,0,$shape.Length,0); $link.Finish($request.Id)
+[void]$app.ReadAudioPcm16($buffer,2048); $link.FirstPlayedAt = [Diagnostics.Stopwatch]::GetTimestamp()
+for ($i=0; $i -lt 5; $i++) { [void]$app.ReadAudioPcm16($buffer,2048) }
+# 12288 frames were handed over at once: 6687 samples, of which 3344 can still
+# be in the host's buffers.
+[void](Show-Frame 'wave'); $heard = $app.Heard
+Assert-That ($app.Player.Position -eq 6687 -and $heard -ge 3343 -and $heard -lt 6687) "The waveform is at $heard of $($app.Player.Position)"
+while ($app.ReadAudioPcm16($buffer,2048)) { }
+$link.Active = $true; [void](Show-Frame 'wave'); Start-Sleep -Milliseconds 200; $heights = Get-WaveHeight; $link.Active = $false
+$loud = @(for ($x=0; $x -lt 464; $x++) { if ($heights[$x] -gt 60) { $x } })
+# 250 columns end at the right edge. The tone covers columns 100 to 149.
+Assert-That ($loud.Count -eq 50 -and $loud[0] -eq 314 -and $loud[-1] -eq 363) "The loud stretch was drawn at $($loud[0]) to $($loud[-1])"
+Assert-That (($heights | Select-Object -Last 90 | Measure-Object -Maximum).Maximum -le 2) 'Silence was drawn as sound'
+'PASS the waveform shows the played samples in place and stays behind what was handed over'
+
 # Positions far past 32 bits: 60 hours into one request.
 [void]$link.Say('long'); $request = $link.Take(0)
 $far = [long]60*3600*24000
