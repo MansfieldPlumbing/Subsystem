@@ -5,23 +5,26 @@
 #   $link = [Reflection.Assembly]::Load('Pwsh.Surface').GetType('KokorokuLink',$true)::Current
 #   Connect-KokorokuLive -Link $link -Live $live -Name 'Live generator'
 # It returns when $Until returns true, which is asked between requests.
+# One generator call runs from the first request until then, through any silence:
+# Step-KokoroLive sends a silent span itself when nothing has been said for a
+# while, so it has to be called while the app is quiet too.
 function Connect-KokorokuLive {
     param([Parameter(Mandatory)] $Link,[Parameter(Mandatory)] $Live,[Parameter(Mandatory)][string] $Name,
-        # The generator gives up after waiting 60 seconds, so it is stopped
-        # first and started again with the next request.
-        [ValidateRange(1,55)][int] $QuietSeconds=45,
+        # How long the app may leave the sound untaken. The generator is not
+        # stepped meanwhile and gives up after 60 seconds, of which up to 30 can
+        # have passed already.
+        [ValidateRange(1,25)][int] $StallSeconds=20,
         [scriptblock] $Until={ $false })
     $running = $false
     $request = $null
-    $quiet = [Diagnostics.Stopwatch]::StartNew()
     $Link.Attach($Name)
     try {
         while (!(& $Until)) {
-            $request = $Link.Take(250)
+            $request = $Link.Take($(if ($running) { 10 } else { 250 }))
             if (!$request) {
-                if ($running -and $quiet.Elapsed.TotalSeconds -ge $QuietSeconds) {
-                    $running = $false
-                    Wait-KokoroLive $Live -Stop
+                if ($running) {
+                    while (Step-KokoroLive $Live) { }
+                    $Live.Sound.Clear()
                 }
                 continue
             }
@@ -38,7 +41,7 @@ function Connect-KokorokuLive {
                         $took = $Link.OfferPcm16($request.Id,$piece,$sent,$count-$sent,100)
                         if ($took -lt 0) { $wanted = $false }
                         elseif ($took) { $sent += $took; $blocked.Restart() }
-                        elseif ($blocked.Elapsed.TotalSeconds -ge $QuietSeconds) {
+                        elseif ($blocked.Elapsed.TotalSeconds -ge $StallSeconds) {
                             $Link.Fail($request.Id,'Nothing was playing the sound')
                             $wanted = $false
                         }
@@ -50,12 +53,12 @@ function Connect-KokorokuLive {
                 if (!$wanted) { Clear-KokoroLive $Live; break }
                 if (!$worked) {
                     if (!$Live.Waiting.Count -and $Live.Feed.Flushed -and !$Live.Feed.Ready() -and $Live.Taken -eq $Live.Feed.Next) { break }
+                    foreach ($one in $Live.Crew) { if ($one.Working.IsCompleted) { throw 'A front end worker stopped' } }
                     [Threading.Thread]::Sleep(0)
                 }
             }
             if ($wanted) { $Link.Finish($request.Id) }
             $request = $null
-            $quiet.Restart()
         }
         if ($running) { $running = $false; Wait-KokoroLive $Live -Stop }
     }

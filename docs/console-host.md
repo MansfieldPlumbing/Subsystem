@@ -238,6 +238,15 @@ The generator is not in the app. It attaches from the same process through
 PowerShell tab. scripts/apps/KokorokuLive.ps1 connects Kokoroku's live
 generator session to these calls.
 
+scripts/apps/Start-KokorokuLive.ps1 opens that session inside the app: DSP
+search path, unsigned session, generator library, shared memory, front end
+workers, then the connection. It expects the generator files in `files/kokoro`
+of the app, in the layout Kokoroku's tools/Invoke-GeneratorTailProbe.ps1 -Live
+makes, and lists any that are missing. It is a draft. It has run on a PC with
+the real front end and a stand-in for libcdsprpc.so, through 75 seconds of
+silence in one generator call, and gave back all shared memory. It has not run
+on a phone.
+
 What the figures cover: first sound runs from the request to the first samples
 handed to the audio stream, so the stream's own buffer (up to 4096 frames, 93 ms)
 is not included. Stop runs from the touch to the generator's next call. The
