@@ -4477,6 +4477,39 @@ function New-ElfPayloadLibrary {
     }
 }
 
+function New-PscElfPayloadLibrary {
+    # The same one-symbol payload library, written by PSC's ElfEncoding faculty
+    # (PscElfCodeLibrary) instead of New-ElfPayloadLibrary. Returns $null
+    # without -PscPath. Test-ElfPayloadLibrary checks either writer's output.
+    param(
+        [Parameter(Mandatory)][string] $Soname,
+        [Parameter(Mandatory)][string] $SymbolName,
+        [Parameter(Mandatory)][byte[]] $Payload,
+        [int] $PageSize = 16384
+    )
+
+    $assembly = Get-PscFaculty -Anchor 'PscElfCodeLibrary' -Declarations @(
+        'PscElfLayout', 'PscElfStringTable', 'PscElfEncoding', 'PscElfExport', 'PscElfCodeLibrary',
+        'PscElfProgramRecord', 'PscElfSectionRecord', 'PscElfSymbolRecord', 'PscElfImageRecord', 'PscElfImageReader')
+    if ($null -eq $assembly) { return $null }
+    $elf = Get-ElfConstants
+    $exportType = $assembly.GetType('PscElfExport', $true)
+    $libraryType = $assembly.GetType('PscElfCodeLibrary', $true)
+    $exports = [Array]::CreateInstance($exportType, 1)
+    $exports.SetValue($exportType::CreateData($SymbolName, $Payload), 0)
+    [byte[]]$bytes = $libraryType::Build([int]$script:Target.ElfClass, [uint16]$elf[$script:Target.Machine],
+        [uint32](Get-ElfHeaderFlags), $Soname, $exports, $PageSize)
+    $symbol = (Read-ElfImage -Image $bytes).Resolved[$SymbolName]
+    if ($null -eq $symbol) { throw "PSC's library does not resolve '$SymbolName'." }
+
+    [pscustomobject]@{
+        Bytes         = $bytes
+        PayloadOffset = [long]$symbol.Value
+        SymbolName    = $SymbolName
+        Soname        = $Soname
+    }
+}
+
 function New-ElfCodeLibrary {
     <#
         A library with exported functions and imported functions reached through
@@ -5318,6 +5351,8 @@ function New-A64MovWide {
     # MOVZ / MOVN: sf opc 100101 hw imm16 Rd
     param([ValidateSet('movz', 'movn')][string] $Op, [ValidateRange(0, 31)][int] $Rd,
           [ValidateRange(0, 65535)][int] $Imm16, [bool] $Is64 = $true)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64MovWide($Op, $Rd, $Imm16, $Is64) }
     $opc = if ($Op -eq 'movz') { 2 } else { 0 }
     [uint32]((([uint32]$Is64) -shl 31) -bor ($opc -shl 29) -bor (0x25 -shl 23) -bor ($Imm16 -shl 5) -bor $Rd)
 }
@@ -5325,12 +5360,16 @@ function New-A64MovWide {
 function New-A64MovRegister {
     # MOV Rd, Rm is ORR Rd, ZR, Rm: sf 01 01010 00 0 Rm 000000 11111 Rd
     param([ValidateRange(0, 30)][int] $Rd, [ValidateRange(0, 30)][int] $Rm, [bool] $Is64 = $true)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64MovRegister($Rd, $Rm, $Is64) }
     [uint32]((([uint32]$Is64) -shl 31) -bor (0x2A000000) -bor ($Rm -shl 16) -bor (31 -shl 5) -bor $Rd)
 }
 
 function New-A64Adr {
     # ADR / ADRP: op immlo 10000 immhi Rd, signed 21-bit immediate
     param([ValidateSet('adr', 'adrp')][string] $Op, [ValidateRange(0, 30)][int] $Rd, [long] $Imm21)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64Adr($Op, $Rd, $Imm21) }
     if ($Imm21 -lt -1048576 -or $Imm21 -gt 1048575) { throw "$Op immediate $Imm21 is out of range." }
     $value = [uint32]($Imm21 -band 0x1FFFFF)
     $opBit = if ($Op -eq 'adrp') { 1 } else { 0 }
@@ -5340,6 +5379,8 @@ function New-A64Adr {
 function New-A64LdrUnsigned {
     # LDR Xt, [Xn, #imm]: 11 111 0 01 01 imm12 Rn Rt, imm12 = offset / 8
     param([ValidateRange(0, 30)][int] $Rt, [ValidateRange(0, 31)][int] $Rn, [ValidateRange(0, 32760)][int] $Offset)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64LoadStore('ldr64', $Rt, $Rn, $Offset) }
     if ($Offset % 8) { throw "LDR offset $Offset is not a multiple of 8." }
     [uint32](0xF9400000u -bor (($Offset / 8) -shl 10) -bor ($Rn -shl 5) -bor $Rt)
 }
@@ -5347,6 +5388,8 @@ function New-A64LdrUnsigned {
 function New-A64BranchRegister {
     # BR / RET: 1101011 0 0 opc 11111 000000 Rn 00000
     param([ValidateSet('br', 'ret')][string] $Op, [ValidateRange(0, 30)][int] $Rn = 30)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64BranchRegister($Op, $Rn) }
     $opc = if ($Op -eq 'ret') { 2 } else { 0 }
     [uint32](0xD61F0000u -bor ($opc -shl 21) -bor ($Rn -shl 5))
 }
@@ -5356,6 +5399,8 @@ function New-A64PairTransfer {
     # opc 10 101 0 mode L imm7 Rt2 Rn Rt; the offset is imm7 * 8.
     param([ValidateSet('stp-pre', 'ldp-post', 'stp', 'ldp')][string] $Op, [ValidateRange(0, 30)][int] $Rt,
           [ValidateRange(0, 30)][int] $Rt2, [ValidateRange(0, 31)][int] $Rn = 31, [int] $Offset)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64PairTransfer($Op, $Rt, $Rt2, $Rn, $Offset) }
     if ($Offset % 8 -or $Offset -lt -512 -or $Offset -gt 504) { throw "$Op offset $Offset is not a multiple of 8 in [-512, 504]." }
     $base = switch ($Op) { 'stp-pre' { 0xA9800000u } 'ldp-post' { 0xA8C00000u } 'stp' { 0xA9000000u } 'ldp' { 0xA9400000u } }
     [uint32]($base -bor (([long]($Offset / 8) -band 0x7F) -shl 15) -bor ($Rt2 -shl 10) -bor ($Rn -shl 5) -bor $Rt)
@@ -5364,18 +5409,24 @@ function New-A64PairTransfer {
 function New-A64AddImmediate {
     # ADD Xd, Xn|SP, #imm12: 1 0 0 100010 0 imm12 Rn Rd. Register 31 is SP here.
     param([ValidateRange(0, 31)][int] $Rd, [ValidateRange(0, 31)][int] $Rn, [ValidateRange(0, 4095)][int] $Imm)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64AddImmediate($Rd, $Rn, $Imm) }
     [uint32](0x91000000u -bor ($Imm -shl 10) -bor ($Rn -shl 5) -bor $Rd)
 }
 
 function New-A64AddRegister {
     # ADD Xd, Xn, Xm: 1 0 0 01011 00 0 Rm 000000 Rn Rd
     param([ValidateRange(0, 30)][int] $Rd, [ValidateRange(0, 30)][int] $Rn, [ValidateRange(0, 30)][int] $Rm)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64AddRegister($Rd, $Rn, $Rm) }
     [uint32](0x8B000000u -bor ($Rm -shl 16) -bor ($Rn -shl 5) -bor $Rd)
 }
 
 function New-A64CompareImmediate {
     # CMP Wn, #imm12 is SUBS WZR, Wn, #imm12: 0 1 1 100010 0 imm12 Rn 11111
     param([ValidateRange(0, 30)][int] $Rn, [ValidateRange(0, 4095)][int] $Imm)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64CompareImmediate($Rn, $Imm) }
     [uint32](0x7100001Fu -bor ($Imm -shl 10) -bor ($Rn -shl 5))
 }
 
@@ -5384,6 +5435,8 @@ function New-A64LoadStore {
     # offset / 8; LDR W: 10 111 0 01 01, imm12 = offset / 4.
     param([ValidateSet('ldr64', 'ldr32', 'str64')][string] $Op, [ValidateRange(0, 30)][int] $Rt,
           [ValidateRange(0, 31)][int] $Rn, [int] $Offset)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64LoadStore($Op, $Rt, $Rn, $Offset) }
     $scale = if ($Op -eq 'ldr32') { 4 } else { 8 }
     if ($Offset % $scale -or $Offset -lt 0 -or $Offset / $scale -gt 4095) { throw "$Op offset $Offset is not a multiple of $scale in range." }
     $base = switch ($Op) { 'ldr64' { 0xF9400000u } 'ldr32' { 0xB9400000u } 'str64' { 0xF9000000u } }
@@ -5394,6 +5447,8 @@ function New-A64Branch {
     # B imm26; B.cond imm19 cond; CBZ/CBNZ sf 011010 op imm19 Rt. The distance
     # is in instructions and must fit the field exactly.
     param([ValidateSet('b', 'b.hs', 'cbz', 'cbnz')][string] $Op, [long] $Distance, [int] $Rt = 0, [bool] $Is64 = $false)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64Branch($Op, $Distance, $Rt, $Is64) }
     if ($Distance % 4) { throw "$Op distance $Distance is not a multiple of 4." }
     $words = [long]($Distance / 4)
     $bits = if ($Op -eq 'b') { 26 } else { 19 }
@@ -7044,7 +7099,10 @@ function Invoke-NativeStep {
         throw "The contract targets machine $expectedMachine; ELF.h declares EM_AARCH64 as $((Get-ElfConstants)['EM_AARCH64'])."
     }
 
-    $library = New-ElfPayloadLibrary -Soname $soname -SymbolName $symbol -Payload $storeBytes -PageSize $pageSize
+    $library = New-PscElfPayloadLibrary -Soname $soname -SymbolName $symbol -Payload $storeBytes -PageSize $pageSize
+    if ($null -eq $library) {
+        $library = New-ElfPayloadLibrary -Soname $soname -SymbolName $symbol -Payload $storeBytes -PageSize $pageSize
+    }
     $report = Test-ElfPayloadLibrary -Library $library -Payload $storeBytes
 
     $outputDirectory = Join-Path $OutputDirectory $script:Target.Abi
@@ -7915,20 +7973,51 @@ function Get-StartupScriptAssets {
     $script:StartupScriptAssets
 }
 
+function Get-PscFaculty {
+    # Lowers a set of PSC declarations once per build from the source -PscPath
+    # names, so setup.ps1 consumes PSC's implementation instead of carrying its
+    # own. Returns $null without -PscPath; callers then keep their local path.
+    [OutputType([System.Reflection.Assembly])]
+    param(
+        [Parameter(Mandatory)][string] $Anchor,
+        [Parameter(Mandatory)][string[]] $Declarations
+    )
+
+    if (-not $PscPath) { return $null }
+    if ($null -eq $script:PscFaculties) { $script:PscFaculties = @{} }
+    $key = $Declarations -join ','
+    if ($script:PscFaculties.ContainsKey($key)) { return $script:PscFaculties[$key] }
+    if ($null -eq $script:PscDocument) {
+        $source = (Resolve-Path -LiteralPath $PscPath -ErrorAction Stop).ProviderPath
+        $script:PscApi = & $source -Mode Api -ErrorAction Stop
+        $script:PscDocument = $script:PscApi.OpenDocument($source)
+    }
+    $found = $script:PscDocument.Query('Declaration', $Anchor, '', 2)
+    if ($found.Count -ne 1) { throw "The supplied PSC source needs one $Anchor declaration." }
+    $assembly = $script:PscApi.LowerDeclarations($found[0].Target.Parent.Parent, $Declarations)
+    $script:PscFaculties[$key] = $assembly
+    return $assembly
+}
+
+function Get-PscNativeEncoding {
+    # PSC's A64 encoder (PscNativeEncoding), or $null without -PscPath. The
+    # independent decoder Read-A64Instruction stays here as the oracle that
+    # checks every emitted word, whichever encoder produced it.
+    if ($null -ne $script:PscNativeEncodingType) { return $script:PscNativeEncodingType }
+    $assembly = Get-PscFaculty -Anchor 'PscNativeEncoding' -Declarations @('PscNativeInstruction', 'PscNativeEncoding')
+    if ($null -eq $assembly) { return $null }
+    $script:PscNativeEncodingType = $assembly.GetType('PscNativeEncoding', $true)
+    return $script:PscNativeEncodingType
+}
+
 function New-PscApkArchive {
     [OutputType([byte[]])]
     param(
-        [Parameter(Mandatory)][string] $Path,
         [Parameter(Mandatory)][System.Collections.Generic.List[object]] $Entries
     )
 
-    $source = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
-    $api = & $source -Mode Api -ErrorAction Stop
-    $document = $api.OpenDocument($source)
-    $matches = $document.Query('Declaration', 'PscZipArchive', '', 2)
-    if ($matches.Count -ne 1) { throw 'The supplied PSC source needs one PscZipArchive declaration.' }
-    $scope = $matches[0].Target.Parent.Parent
-    $assembly = $api.LowerDeclarations($scope, [string[]]@('PscZipEntry', 'PscZipRecord', 'PscZipArchive'))
+    $assembly = Get-PscFaculty -Anchor 'PscZipArchive' -Declarations @('PscZipEntry', 'PscZipRecord', 'PscZipArchive')
+    if ($null -eq $assembly) { throw 'New-PscApkArchive needs -PscPath.' }
     $entryType = $assembly.GetType('PscZipEntry', $true)
     $archiveType = $assembly.GetType('PscZipArchive', $true)
     $payloads = [Array]::CreateInstance($entryType, $Entries.Count)
@@ -8038,7 +8127,7 @@ function Invoke-AssembleStep {
     }
 
     [byte[]]$apkBytes = if ($PscPath) {
-        New-PscApkArchive -Path $PscPath -Entries $entries
+        New-PscApkArchive -Entries $entries
     } else {
         New-ApkArchive -Entries $entries
     }
