@@ -282,7 +282,7 @@ of the app, in the layout Kokoroku's tools/Invoke-GeneratorTailProbe.ps1 -Live
 makes, and lists any that are missing. tools/Install-KokorokuGenerator.ps1 puts
 them there, with both scripts, and the app runs Start-KokorokuLive at its start
 if it is installed. The installer refuses files that differ from the build's
-live-package.json. With `-Release` that list is required, and both commits in it
+live-package.clixml. With `-Release` that list is required, and both commits in it
 must have been built clean. It is a draft. It has run on a PC with
 the real front end and a stand-in for libcdsprpc.so, through 75 seconds of
 silence in one generator call, and gave back all shared memory. It has not run

@@ -1,5 +1,5 @@
 #requires -Version 7.7
-# Which generator files the installer accepts, with and without live-package.json. No
+# Which generator files the installer accepts, with and without live-package.clixml. No
 # phone: -CheckOnly with placeholder files. Pass a Kokoroku checkout with the live generator, and PSC.ps1.
 param([Parameter(Mandatory)][string] $Kokoroku, [Parameter(Mandatory)][string] $PscPath)
 $ErrorActionPreference='Stop'
@@ -7,7 +7,7 @@ Set-StrictMode -Version Latest
 $PscPath=(Resolve-Path $PscPath).ProviderPath
 $folder=[IO.Directory]::CreateTempSubdirectory('installer-').FullName
 try {
-    foreach ($name in 'libkokoro_generator_tail_skel.so','live-ring.json','tables.bin','weights.bin','Kokoroku.ps1','Kokoroku.dll') { [IO.File]::WriteAllText("$folder/$name",$name) }
+    foreach ($name in 'libkokoro_generator_tail_skel.so','live-ring.clixml','tables.bin','weights.bin','Kokoroku.ps1','Kokoroku.dll') { [IO.File]::WriteAllText("$folder/$name",$name) }
     [IO.File]::WriteAllBytes("$folder/scales.bin",[byte[]]::new(4096))
     $source=[IO.File]::ReadAllText((Resolve-Path "$Kokoroku/src/runspace/Kokoro.LiveInput.ps1").ProviderPath)
     function Test-Input([string] $Name,[string] $Text,[bool] $Accept) {
@@ -32,18 +32,18 @@ try {
     Test-Input text (Edit-Source 'The run has ended.' 'The run is over.') $false
     Test-Input field (Edit-Source '[bool] $Flushed ' '[int] $Flushed ') $false
 
-    # The whole set against live-package.json. The PSC comparison plays no part here.
-    $listPath="$folder/live-package.json"
+    # The whole set against live-package.clixml. The PSC comparison plays no part here.
+    $listPath="$folder/live-package.clixml"
     $paths=[ordered]@{}
-    foreach ($name in 'libkokoro_generator_tail_skel.so','live-ring.json','tables.bin','weights.bin','scales.bin','Kokoroku.ps1','Kokoroku.dll') { $paths[$name]="$folder/$name" }
-    $paths['KokoroLiveInput.dll']="$folder/same.dll"; $paths['Kokoro.LiveSession.ps1']="$Kokoroku/src/runspace/Kokoro.LiveSession.ps1"
+    foreach ($name in 'libkokoro_generator_tail_skel.so','live-ring.clixml','tables.bin','weights.bin','scales.bin','Kokoroku.ps1','Kokoroku.dll') { $paths[$name]="$folder/$name" }
+    $paths['KokoroLiveInput.dll']="$folder/same.dll"; foreach ($name in 'Kokoro.LiveSession.ps1','Native.Binding.psm1') { $paths[$name]="$Kokoroku/src/runspace/$name" }
     function New-List {
         $list=[ordered]@{ Format=1; Library=[ordered]@{ Commit='a'*40; Clean=$true }; Packed=[ordered]@{ Commit='b'*40; Clean=$true }; Files=[ordered]@{} }
         foreach ($name in $paths.Keys) { $list.Files[$name]=(Get-FileHash -LiteralPath $paths[$name]).Hash }
         $list
     }
     function Test-List([string] $Name,$List,[string] $Refusal='',[string] $Warning='',[hashtable] $Options=@{}) {
-        if ($List) { $List | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $listPath } else { [IO.File]::Delete($listPath) }
+        if ($List) { $List | Export-Clixml -Depth 4 -LiteralPath $listPath } else { [IO.File]::Delete($listPath) }
         $caught=''; $warnings=@(); $result=@()
         try { $result=@(& "$PSScriptRoot/Install-KokorokuGenerator.ps1" -Kokoroku $Kokoroku -EmissionDirectory $folder -FixtureDirectory $folder -LiveInputAssembly "$folder/same.dll" -Adb none -CheckOnly @Options -WarningVariable warnings 3>$null) }
         catch { $caught=[string]$_ }
@@ -70,8 +70,8 @@ try {
     }
     [IO.File]::WriteAllText("$folder/voice.pt",'voice')
     Test-List 'a voice not listed' (New-List) -Warning 'does not list voice.pt' -Options @{ VoicePacks="$folder/voice.pt" }
-    Test-List 'none' $null -Warning 'No live-package.json' -Options @{ PscPath=$PscPath }
-    Test-List 'none, for a release' $null 'A release needs live-package.json' -Options @{ PscPath=$PscPath; Release=$true }
-    Test-List 'none, and no PSC' $null 'pass -PscPath' -Warning 'No live-package.json'
+    Test-List 'none' $null -Warning 'No live-package.clixml' -Options @{ PscPath=$PscPath }
+    Test-List 'none, for a release' $null 'A release needs live-package.clixml' -Options @{ PscPath=$PscPath; Release=$true }
+    Test-List 'none, and no PSC' $null 'pass -PscPath' -Warning 'No live-package.clixml'
 }
 finally { [IO.Directory]::Delete($folder,$true) }

@@ -8,7 +8,7 @@
 # makes on the phone:
 #   Native.Binding.psm1
 #   dsp/libkokoro_generator_tail_skel.so
-#   generator-tail/ live-ring.json, KokoroLiveInput.dll, Kokoro.LiveSession.ps1,
+#   generator-tail/ live-ring.clixml, KokoroLiveInput.dll, Kokoro.LiveSession.ps1,
 #                   weights.bin, tables.bin, scales.bin
 #   generator-tail/system/ Kokoroku.ps1, Kokoroku.dll
 param([string] $Root,[string] $Composition='Preferred',[ValidateRange(1,8)][int] $Workers=3,
@@ -25,7 +25,7 @@ $library = 'libkokoro_generator_tail_skel.so'
 $paths = @{
     Binding=[IO.Path]::Combine($Root,'Native.Binding.psm1'); Library=[IO.Path]::Combine($Root,'dsp',$library)
     System=[IO.Path]::Combine($dir,'system','Kokoroku.ps1'); Assembly=[IO.Path]::Combine($dir,'system','Kokoroku.dll')
-    Ring=[IO.Path]::Combine($dir,'live-ring.json'); Input=[IO.Path]::Combine($dir,'KokoroLiveInput.dll'); Session=[IO.Path]::Combine($dir,'Kokoro.LiveSession.ps1')
+    Ring=[IO.Path]::Combine($dir,'live-ring.clixml'); Input=[IO.Path]::Combine($dir,'KokoroLiveInput.dll'); Session=[IO.Path]::Combine($dir,'Kokoro.LiveSession.ps1')
     Weights=[IO.Path]::Combine($dir,'weights.bin'); Tables=[IO.Path]::Combine($dir,'tables.bin'); Scales=[IO.Path]::Combine($dir,'scales.bin')
 }
 $missing = @($paths.Values | Where-Object { ![IO.File]::Exists($_) } | Sort-Object)
@@ -100,7 +100,7 @@ try {
     $live = Open-KokoroLive @{
         Abi=$abi; Native=$native; Invoke=$invoke; Handle=$handle; Payloads=$payloads
         Weights=[IO.File]::ReadAllBytes($paths.Weights); Tables=[IO.File]::ReadAllBytes($paths.Tables); Scales=$scales
-        Ring=([IO.File]::ReadAllText($paths.Ring) | ConvertFrom-Json -AsHashtable)
+        Ring=[Management.Automation.PSSerializer]::Deserialize([IO.File]::ReadAllText($paths.Ring))
         InputType=[Reflection.Assembly]::LoadFile($paths.Input).GetType('KokoroLiveInput',$true)
         System=$paths.System; Composition=$Composition; Workers=$Workers; State=$state
     }
