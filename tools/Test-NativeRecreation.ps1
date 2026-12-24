@@ -20,11 +20,17 @@ foreach ($Architecture in 'arm64','arm32','x64') {
     $image=Read-ElfImage -Image $lib.Bytes
     $elf=Get-ElfConstants
     if (!($image.Tags[[uint64]$elf.DT_FLAGS_1] -band $elf.DF_1_NODELETE)) { throw 'Host can be unloaded' }
-    $steps=$lib.Functions['ANativeActivity_onCreate']
+    $steps=$lib.Functions['ANativeActivity_onCreate']; $warm='attach'
+    if ($Architecture -eq 'arm64') {
+        # The start is a function of its own, which the speech service calls too.
+        $start=@($steps.Where({$_.Op -eq 'call-data'}))
+        if ($start[0].Data -cne 'runtimeStart' -or $steps[[array]::IndexOf($steps,$start[0])+1].Op -cne 'cbnz' -or $start.Count -ne 2) { throw 'The activity goes on after a failed start' }
+        $steps=@($lib.Functions['pwsh_runtime_start'])+$steps; $warm='ready'
+    }
     $check=@($steps.Where({$_.Data -eq 'runPowerShell' -and $_.Op -like 'load*'}))
-    $branch=@($steps.Where({$_.Label -eq 'attach'}))
+    $branch=@($steps.Where({$_.Label -eq $warm}))
     $init=@($steps.Where({$_.Import -eq 'coreclr_initialize'}))
-    $attach=@($steps.Where({$_.Name -eq 'attach'}))
+    $attach=@($steps.Where({$_.Name -eq $warm}))
     $call=@($steps.Where({$_.Op -eq 'call-data' -and $_.Data -eq 'runPowerShell'}))
     $order=@($check)+$branch+$init+$attach+$call
     $last=-1

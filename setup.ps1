@@ -2291,6 +2291,180 @@ function Add-SettingsEntry {
     return $entry
 }
 
+# The class setup.ps1 compiles into Pwsh.Speech.dll, and which of its static
+# methods is the native half of each method of PSC's AndroidSpeechPeer.
+$script:SpeechServiceClass = 'SpeechService'
+$script:SpeechReceivers = @{
+    onIsLanguageAvailable = 'Available'; onLoadLanguage = 'Available'; onGetLanguage = 'Language'
+    onGetVoices = 'ListVoices'; onIsValidVoiceName = 'Valid'; onLoadVoice = 'Valid'; onGetDefaultVoiceNameFor = 'Default'
+    onSynthesizeText = 'Synthesize'; onStop = 'Stop'; end = 'Ended'
+}
+
+function Add-SpeechEntry {
+    # StartSpeech(JNIEnv*, service, AssetManager): the managed entry of the text
+    # to speech service. Android calls it on the main thread before the service
+    # answers anything, with or without an activity in the process.
+    param([Reflection.Emit.ModuleBuilder] $Module,[Reflection.Emit.TypeBuilder] $Owner,[type] $Service,[type] $Surface,
+          $RunScript,$Prepare,$LogWrite,$FromJava,[int] $AssetManagerOffset)
+    $op = [Reflection.Emit.OpCodes]
+    $public = [Reflection.MethodAttributes]'Public,Static,HideBySig'
+    $ptr = [IntPtr]
+    $marshal = [Runtime.InteropServices.Marshal]
+    $unmanaged = [Runtime.InteropServices.UnmanagedCallersOnlyAttribute]
+    $attribute = [Reflection.Emit.CustomAttributeBuilder]::new(
+        $unmanaged.GetConstructor([type[]]@()),[object[]]@(),
+        [Reflection.FieldInfo[]]@($unmanaged.GetField('CallConvs')),
+        [object[]]@(,[type[]]@([Runtime.CompilerServices.CallConvCdecl])))
+    $message = $Owner.DefineMethod('SpeechLog',$public,[void],[type[]]@([string]))
+    $il = $message.GetILGenerator()
+    $il.Emit($op::Ldc_I4_4)
+    $il.Emit($op::Ldstr,'Pwsh')
+    $il.Emit($op::Ldarg_0)
+    $il.Emit($op::Call,$LogWrite)
+    $il.Emit($op::Pop)
+    $il.Emit($op::Ret)
+
+    $descriptor = (Get-PscFaculty -Faculty 'AndroidSpeechPeer').GetType('AndroidSpeechPeer',$true)
+    $callbacks = @(foreach ($native in $descriptor::Natives($descriptor::Descriptor($script:PackageName,$script:SpeechServiceClass))) {
+        $target = $Service.GetMethod($script:SpeechReceivers[$native.Name])
+        if (!$target -or !$target.IsStatic) { throw "The speech service does not answer $($native.Name)." }
+        $types = [type[]]$target.GetParameters().ParameterType
+        # JNIEnv, the service and one reference for each parameter.
+        if ($types.Length -ne 2+$native.Proto.Parameters.Length -or @($types | Where-Object { $_ -ne $ptr }).Count) { throw "The speech service answers $($native.Name) with other parameters." }
+        $receiver = $Owner.DefineMethod("Speech_$($native.Name)",$public,$target.ReturnType,$types)
+        $receiver.SetCustomAttribute($attribute)
+        $il = $receiver.GetILGenerator()
+        for ($i=0;$i -lt $types.Length;$i++) { $il.Emit($op::Ldarg,[int16]$i) }
+        $il.Emit($op::Call,$target)
+        $il.Emit($op::Ret)
+        @{ JavaName=$native.Name; Descriptor=$native.Proto.Descriptor(); Receiver=$receiver }
+    })
+    $peers = $Module.DefineType('Dev.MansfieldPlumbing.Pwsh.SpeechPeers',[Reflection.TypeAttributes]'NotPublic,Abstract,Sealed,BeforeFieldInit')
+    $bind = Add-JniRegistration $peers $callbacks -Direct
+    [void]$peers.CreateType()
+
+    # Only the asset manager of this block is read: RunScript's other uses of an
+    # ANativeActivity are the console's, which this process may never open.
+    $block = $Owner.DefineField('SpeechActivity',$ptr,[Reflection.FieldAttributes]'Private,Static')
+    $worker = $Owner.DefineMethod('SpeechWorker',$public,[void],[type[]]@())
+    $il = $worker.GetILGenerator()
+    $problem = $il.DeclareLocal([Exception])
+    [void]$il.BeginExceptionBlock()
+    [void]$il.BeginExceptionBlock()
+    $il.Emit($op::Ldsfld,$block)
+    $il.Emit($op::Ldnull)
+    $il.Emit($op::Ldstr,'Start-Speech.ps1')
+    $il.Emit($op::Call,$RunScript)
+    $il.Emit($op::Pop)
+    $il.BeginCatchBlock([Exception])
+    $il.Emit($op::Stloc,$problem)
+    $il.Emit($op::Ldstr,'SPEECH worker failed: ')
+    $il.Emit($op::Ldloc,$problem)
+    $il.Emit($op::Callvirt,[object].GetMethod('ToString',[type[]]@()))
+    $il.Emit($op::Call,[string].GetMethod('Concat',[type[]]@([string],[string])))
+    $il.Emit($op::Call,$message)
+    $il.EndExceptionBlock()
+    $il.BeginFinallyBlock()
+    $il.Emit($op::Call,$Service.GetMethod('Gone'))
+    $il.EndExceptionBlock()
+    $il.Emit($op::Ret)
+
+    $entry = $Owner.DefineMethod('StartSpeech',$public,[int],[type[]]@($ptr,$ptr,$ptr))
+    $il = $entry.GetILGenerator()
+    $instance = $il.DeclareLocal($Service)
+    $bridge = $il.DeclareLocal($Service.GetField('Bridge').FieldType)
+    $result = $il.DeclareLocal([int])
+    $problem = $il.DeclareLocal([Exception])
+    $thread = $il.DeclareLocal([Threading.Thread])
+    [void]$il.BeginExceptionBlock()
+    $il.Emit($op::Call,$Prepare)
+    $il.Emit($op::Newobj,$Service.GetConstructor([type[]]@()))
+    $il.Emit($op::Stloc,$instance)
+    $il.Emit($op::Newobj,$bridge.LocalType.GetConstructor([type[]]@()))
+    $il.Emit($op::Stloc,$bridge)
+    $il.Emit($op::Ldloc,$instance)
+    $il.Emit($op::Ldloc,$bridge)
+    $il.Emit($op::Stfld,$Service.GetField('Bridge'))
+    foreach ($side in @{ Type=$bridge.LocalType; Local=$bridge },@{ Type=$Service; Local=$instance }) {
+        foreach ($field in $side.Type.GetFields([Reflection.BindingFlags]'Public,Instance')) {
+            if (![Delegate].IsAssignableFrom($field.FieldType)) { continue }
+            $invoke = $field.FieldType.GetMethod('Invoke')
+            $types = [type[]]@($invoke.GetParameters() | ForEach-Object ParameterType)
+            if ($side.Type -eq $bridge.LocalType) {
+                if (!$script:JniFunctionTable.Contains($field.Name)) { throw "Unknown JNI function $($field.Name)" }
+                $target = $Owner.DefineMethod(('Speech'+$field.Name),$public,$invoke.ReturnType,$types)
+                Add-JniCallBody $target $field.Name $invoke.ReturnType $types
+            }
+            elseif ($field.Name -ceq 'Log') { $target = $message }
+            else {
+                $target = $Surface.GetMethod($field.Name,$types)
+                if (!$target -or !$target.IsStatic -or $target.ReturnType -ne $invoke.ReturnType) { throw "A Surface that speaks for other apps needs static $($field.Name)($($types.Name -join ', ')) returning $($invoke.ReturnType.Name)." }
+            }
+            $il.Emit($op::Ldloc,$side.Local)
+            $il.Emit($op::Ldnull)
+            $il.Emit($op::Ldftn,$target)
+            $il.Emit($op::Newobj,$field.FieldType.GetConstructor([type[]]@([object],$ptr)))
+            $il.Emit($op::Stfld,$field)
+        }
+    }
+    $ready = $il.DefineLabel()
+    $running = $il.DefineLabel()
+    $il.Emit($op::Ldsfld,$block)
+    $il.Emit($op::Brtrue,$ready)
+    # The application's asset manager, kept for as long as the process lives.
+    $newRef = $Owner.DefineMethod('SpeechKeepReference',$public,$ptr,[type[]]@($ptr,$ptr))
+    Add-JniCallBody $newRef 'NewGlobalRef' $ptr ([type[]]@($ptr,$ptr))
+    $il.Emit($op::Ldc_I4,[int]($AssetManagerOffset+8))
+    $il.Emit($op::Ldc_I4_1)
+    $il.Emit($op::Call,[Runtime.InteropServices.NativeMemory].GetMethod('AllocZeroed',[type[]]@([UIntPtr],[UIntPtr])))
+    $il.Emit($op::Stsfld,$block)
+    $il.Emit($op::Ldsfld,$block)
+    $il.Emit($op::Ldc_I4,[int]$AssetManagerOffset)
+    $il.Emit($op::Ldarg_0)
+    $il.Emit($op::Ldarg_0)
+    $il.Emit($op::Ldarg_2)
+    $il.Emit($op::Call,$newRef)
+    $il.Emit($op::Call,$FromJava)
+    $il.Emit($op::Call,$marshal.GetMethod('WriteIntPtr',[type[]]@($ptr,[int],$ptr)))
+    $il.MarkLabel($ready)
+    $il.Emit($op::Ldarg_0)
+    $il.Emit($op::Ldarg_1)
+    $il.Emit($op::Call,$bind)
+    $il.Emit($op::Ldloc,$instance)
+    $il.Emit($op::Ldarg_0)
+    $il.Emit($op::Call,$Service.GetMethod('Begin'))
+    $il.Emit($op::Brfalse,$running)
+    $il.Emit($op::Ldnull)
+    $il.Emit($op::Ldftn,$worker)
+    $il.Emit($op::Newobj,[Threading.ThreadStart].GetConstructor([type[]]@([object],$ptr)))
+    $il.Emit($op::Ldc_I4,[int]8388608)
+    $il.Emit($op::Newobj,[Threading.Thread].GetConstructor([type[]]@([Threading.ThreadStart],[int])))
+    $il.Emit($op::Stloc,$thread)
+    $il.Emit($op::Ldloc,$thread)
+    $il.Emit($op::Ldc_I4_1)
+    $il.Emit($op::Callvirt,[Threading.Thread].GetProperty('IsBackground').SetMethod)
+    $il.Emit($op::Ldloc,$thread)
+    $il.Emit($op::Callvirt,[Threading.Thread].GetMethod('Start',[type[]]@()))
+    $il.MarkLabel($running)
+    $il.Emit($op::Ldstr,'SPEECH service ready')
+    $il.Emit($op::Call,$message)
+    $il.Emit($op::Ldc_I4,[int]0x50575348)
+    $il.Emit($op::Stloc,$result)
+    $il.BeginCatchBlock([Exception])
+    $il.Emit($op::Stloc,$problem)
+    $il.Emit($op::Ldstr,'SPEECH service failed: ')
+    $il.Emit($op::Ldloc,$problem)
+    $il.Emit($op::Callvirt,[object].GetMethod('ToString',[type[]]@()))
+    $il.Emit($op::Call,[string].GetMethod('Concat',[type[]]@([string],[string])))
+    $il.Emit($op::Call,$message)
+    $il.Emit($op::Ldloc,$problem)
+    $il.Emit($op::Callvirt,[Exception].GetProperty('HResult').GetMethod)
+    $il.Emit($op::Stloc,$result)
+    $il.EndExceptionBlock()
+    $il.Emit($op::Ldloc,$result)
+    $il.Emit($op::Ret)
+}
+
 function Get-JavaPeerContract {
     <#
         The owned Java peer's native methods, written once. The DEX declares
@@ -2328,22 +2502,16 @@ function ConvertTo-JniDescriptor {
     '(' + (@($Proto.Parameters) -join '') + ')' + $Proto.Return
 }
 
-function Add-NativePeerMethods {
-    # Owned JNI registration, using the admitted jni.h function table. No
-    # Mono.Android, Java.Interop, type maps or generated registration strings.
+function Add-JniRegistration {
+    # Bind(ANativeActivity*) or, for -Direct, Bind(JNIEnv*, jobject): registers
+    # each callback's receiver as the native method of the object's class.
     param(
-        [Parameter(Mandatory)][Reflection.Emit.ModuleBuilder] $Module,
-        [Parameter(Mandatory)][Reflection.Emit.TypeBuilder] $Owner,
-        [Parameter(Mandatory)][Reflection.MethodInfo] $LogWrite,
-        [Parameter(Mandatory)][int] $ErrorPriority,
-        [type] $Panel,
-        [string] $TypePrefix = 'Dev.MansfieldPlumbing.Pwsh'
+        [Parameter(Mandatory)][Reflection.Emit.TypeBuilder] $jniType,
+        [Parameter(Mandatory)][object[]] $Callbacks,
+        [switch] $Direct
     )
     $publicStatic = [Reflection.MethodAttributes]'Public,Static,HideBySig'
     $privateStatic = [Reflection.MethodAttributes]'Private,Static,HideBySig'
-    $contract = Get-JavaPeerContract -Panel ($null -ne $Panel)
-    $jniType = $Module.DefineType(($TypePrefix + '.JavaPeers'),
-        [Reflection.TypeAttributes]'NotPublic,Abstract,Sealed,BeforeFieldInit')
     $readPointer = [Runtime.InteropServices.Marshal].GetMethod('ReadIntPtr', [type[]]@([IntPtr], [int]))
     $pointerSize = [IntPtr].GetProperty('Size').GetMethod
     # These signatures are the literal JNI declarations in pinned jni.h.
@@ -2375,6 +2543,130 @@ function Add-NativePeerMethods {
     $il.MarkLabel($okay)
     $il.Emit([Reflection.Emit.OpCodes]::Ret)
 
+    $bind = $jniType.DefineMethod('Bind', $publicStatic, [void], [type[]]$(if ($Direct) { @([IntPtr], [IntPtr]) } else { @([IntPtr]) }))
+    $il = $bind.GetILGenerator()
+    $envLocal = $il.DeclareLocal([IntPtr])
+    $classLocal = $il.DeclareLocal([IntPtr])
+    $methodsLocal = $il.DeclareLocal([IntPtr])
+    $nameLocals = @(); $descriptorLocals = @()
+    foreach ($callback in $callbacks) {
+        $nameLocals += $il.DeclareLocal([IntPtr]); $descriptorLocals += $il.DeclareLocal([IntPtr])
+    }
+    $allocate = [Runtime.InteropServices.Marshal].GetMethod('AllocHGlobal', [type[]]@([int]))
+    $free = [Runtime.InteropServices.Marshal].GetMethod('FreeHGlobal', [type[]]@([IntPtr]))
+    $encode = [Runtime.InteropServices.Marshal].GetMethod('StringToCoTaskMemUTF8', [type[]]@([string]))
+    $freeString = [Runtime.InteropServices.Marshal].GetMethod('FreeCoTaskMem', [type[]]@([IntPtr]))
+    $writePointer = [Runtime.InteropServices.Marshal].GetMethod('WriteIntPtr', [type[]]@([IntPtr], [int], [IntPtr]))
+    if ($Direct) {
+        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
+        $il.Emit([Reflection.Emit.OpCodes]::Stloc, $envLocal)
+    }
+    else {
+        $hasActivity = $il.DefineLabel()
+        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
+        $il.Emit([Reflection.Emit.OpCodes]::Brtrue, $hasActivity)
+        $il.Emit([Reflection.Emit.OpCodes]::Ldstr, 'nativeActivity')
+        $il.Emit([Reflection.Emit.OpCodes]::Newobj, [ArgumentNullException].GetConstructor([type[]]@([string])))
+        $il.Emit([Reflection.Emit.OpCodes]::Throw)
+        $il.MarkLabel($hasActivity)
+        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
+        $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
+        $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_2)
+        $il.Emit([Reflection.Emit.OpCodes]::Mul)
+        $il.Emit([Reflection.Emit.OpCodes]::Call, $readPointer)
+        $il.Emit([Reflection.Emit.OpCodes]::Stloc, $envLocal)
+    }
+    [void]$il.BeginExceptionBlock()
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
+    if ($Direct) { $il.Emit([Reflection.Emit.OpCodes]::Ldarg_1) }
+    else {
+        $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
+        $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
+        $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_3)
+        $il.Emit([Reflection.Emit.OpCodes]::Mul)
+        $il.Emit([Reflection.Emit.OpCodes]::Call, $readPointer)
+    }
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $jniMethods.GetObjectClass)
+    $il.Emit([Reflection.Emit.OpCodes]::Stloc, $classLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $check)
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4, [int](3*$callbacks.Count))
+    $il.Emit([Reflection.Emit.OpCodes]::Mul)
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $allocate)
+    $il.Emit([Reflection.Emit.OpCodes]::Stloc, $methodsLocal)
+    for ($index = 0; $index -lt $callbacks.Count; $index++) {
+        $callback = $callbacks[$index]
+        foreach ($entry in @(
+            @{ Text = $callback.JavaName; Local = $nameLocals[$index] },
+            @{ Text = $callback.Descriptor; Local = $descriptorLocals[$index] })) {
+            $il.Emit([Reflection.Emit.OpCodes]::Ldstr, $entry.Text)
+            $il.Emit([Reflection.Emit.OpCodes]::Call, $encode)
+            $il.Emit([Reflection.Emit.OpCodes]::Stloc, $entry.Local)
+        }
+        for ($part = 0; $part -lt 3; $part++) {
+            $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $methodsLocal)
+            $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
+            $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4, [int](3 * $index + $part))
+            $il.Emit([Reflection.Emit.OpCodes]::Mul)
+            switch ($part) {
+                0 { $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $nameLocals[$index]) }
+                1 { $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $descriptorLocals[$index]) }
+                2 { $il.Emit([Reflection.Emit.OpCodes]::Ldftn, $callback.Receiver) }
+            }
+            $il.Emit([Reflection.Emit.OpCodes]::Call, $writePointer)
+        }
+    }
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $classLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $methodsLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4,[int]$callbacks.Count)
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $jniMethods.RegisterNatives)
+    $registrationResult = $il.DeclareLocal([int])
+    $il.Emit([Reflection.Emit.OpCodes]::Stloc, $registrationResult)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $check)
+    $registered = $il.DefineLabel()
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $registrationResult)
+    $il.Emit([Reflection.Emit.OpCodes]::Brfalse, $registered)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldstr, 'RegisterNatives rejected the owned activity peer.')
+    $il.Emit([Reflection.Emit.OpCodes]::Newobj, [InvalidOperationException].GetConstructor([type[]]@([string])))
+    $il.Emit([Reflection.Emit.OpCodes]::Throw)
+    $il.MarkLabel($registered)
+    $il.BeginFinallyBlock()
+    foreach ($local in @($nameLocals) + @($descriptorLocals)) {
+        $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $local)
+        $il.Emit([Reflection.Emit.OpCodes]::Call, $freeString)
+    }
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $methodsLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $free)
+    $noClass = $il.DefineLabel()
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $classLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Brfalse, $noClass)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $classLocal)
+    $il.Emit([Reflection.Emit.OpCodes]::Call, $jniMethods.DeleteLocalRef)
+    $il.MarkLabel($noClass)
+    $il.EndExceptionBlock()
+    $il.Emit([Reflection.Emit.OpCodes]::Ret)
+    $bind
+}
+
+function Add-NativePeerMethods {
+    # Owned JNI registration, using the admitted jni.h function table. No
+    # Mono.Android, Java.Interop, type maps or generated registration strings.
+    param(
+        [Parameter(Mandatory)][Reflection.Emit.ModuleBuilder] $Module,
+        [Parameter(Mandatory)][Reflection.Emit.TypeBuilder] $Owner,
+        [Parameter(Mandatory)][Reflection.MethodInfo] $LogWrite,
+        [Parameter(Mandatory)][int] $ErrorPriority,
+        [type] $Panel,
+        [string] $TypePrefix = 'Dev.MansfieldPlumbing.Pwsh'
+    )
+    $publicStatic = [Reflection.MethodAttributes]'Public,Static,HideBySig'
+    $contract = Get-JavaPeerContract -Panel ($null -ne $Panel)
+    $jniType = $Module.DefineType(($TypePrefix + '.JavaPeers'),
+        [Reflection.TypeAttributes]'NotPublic,Abstract,Sealed,BeforeFieldInit')
     $callbacks = @(
         @{ Name = 'OnActivityResult'; JavaName = 'n_onActivityResult'; Descriptor = (ConvertTo-JniDescriptor $contract.Natives['n_onActivityResult'])
            Delegate = [Action[int,int,IntPtr]]; Parameters = [type[]]@([int], [int], [IntPtr]) },
@@ -2455,103 +2747,7 @@ function Add-NativePeerMethods {
     if ((@($callbacks | ForEach-Object { $_.JavaName }) -join ',') -cne (@($contract.Natives.Keys) -join ',')) {
         throw "The host registers $(@($callbacks | ForEach-Object { $_.JavaName }) -join ', ') but the Java peer declares $(@($contract.Natives.Keys) -join ', ')."
     }
-    $bind = $jniType.DefineMethod('Bind', $publicStatic, [void], [type[]]@([IntPtr]))
-    $il = $bind.GetILGenerator()
-    $envLocal = $il.DeclareLocal([IntPtr])
-    $classLocal = $il.DeclareLocal([IntPtr])
-    $methodsLocal = $il.DeclareLocal([IntPtr])
-    $nameLocals = @(); $descriptorLocals = @()
-    foreach ($callback in $callbacks) {
-        $nameLocals += $il.DeclareLocal([IntPtr]); $descriptorLocals += $il.DeclareLocal([IntPtr])
-    }
-    $allocate = [Runtime.InteropServices.Marshal].GetMethod('AllocHGlobal', [type[]]@([int]))
-    $free = [Runtime.InteropServices.Marshal].GetMethod('FreeHGlobal', [type[]]@([IntPtr]))
-    $encode = [Runtime.InteropServices.Marshal].GetMethod('StringToCoTaskMemUTF8', [type[]]@([string]))
-    $freeString = [Runtime.InteropServices.Marshal].GetMethod('FreeCoTaskMem', [type[]]@([IntPtr]))
-    $writePointer = [Runtime.InteropServices.Marshal].GetMethod('WriteIntPtr', [type[]]@([IntPtr], [int], [IntPtr]))
-    $hasActivity = $il.DefineLabel()
-    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
-    $il.Emit([Reflection.Emit.OpCodes]::Brtrue, $hasActivity)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldstr, 'nativeActivity')
-    $il.Emit([Reflection.Emit.OpCodes]::Newobj, [ArgumentNullException].GetConstructor([type[]]@([string])))
-    $il.Emit([Reflection.Emit.OpCodes]::Throw)
-    $il.MarkLabel($hasActivity)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_2)
-    $il.Emit([Reflection.Emit.OpCodes]::Mul)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $readPointer)
-    $il.Emit([Reflection.Emit.OpCodes]::Stloc, $envLocal)
-    [void]$il.BeginExceptionBlock()
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldarg_0)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4_3)
-    $il.Emit([Reflection.Emit.OpCodes]::Mul)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $readPointer)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $jniMethods.GetObjectClass)
-    $il.Emit([Reflection.Emit.OpCodes]::Stloc, $classLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $check)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4, [int](3*$callbacks.Count))
-    $il.Emit([Reflection.Emit.OpCodes]::Mul)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $allocate)
-    $il.Emit([Reflection.Emit.OpCodes]::Stloc, $methodsLocal)
-    for ($index = 0; $index -lt $callbacks.Count; $index++) {
-        $callback = $callbacks[$index]
-        foreach ($entry in @(
-            @{ Text = $callback.JavaName; Local = $nameLocals[$index] },
-            @{ Text = $callback.Descriptor; Local = $descriptorLocals[$index] })) {
-            $il.Emit([Reflection.Emit.OpCodes]::Ldstr, $entry.Text)
-            $il.Emit([Reflection.Emit.OpCodes]::Call, $encode)
-            $il.Emit([Reflection.Emit.OpCodes]::Stloc, $entry.Local)
-        }
-        for ($part = 0; $part -lt 3; $part++) {
-            $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $methodsLocal)
-            $il.Emit([Reflection.Emit.OpCodes]::Call, $pointerSize)
-            $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4, [int](3 * $index + $part))
-            $il.Emit([Reflection.Emit.OpCodes]::Mul)
-            switch ($part) {
-                0 { $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $nameLocals[$index]) }
-                1 { $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $descriptorLocals[$index]) }
-                2 { $il.Emit([Reflection.Emit.OpCodes]::Ldftn, $callback.Receiver) }
-            }
-            $il.Emit([Reflection.Emit.OpCodes]::Call, $writePointer)
-        }
-    }
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $classLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $methodsLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldc_I4,[int]$callbacks.Count)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $jniMethods.RegisterNatives)
-    $registrationResult = $il.DeclareLocal([int])
-    $il.Emit([Reflection.Emit.OpCodes]::Stloc, $registrationResult)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $check)
-    $registered = $il.DefineLabel()
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $registrationResult)
-    $il.Emit([Reflection.Emit.OpCodes]::Brfalse, $registered)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldstr, 'RegisterNatives rejected the owned activity peer.')
-    $il.Emit([Reflection.Emit.OpCodes]::Newobj, [InvalidOperationException].GetConstructor([type[]]@([string])))
-    $il.Emit([Reflection.Emit.OpCodes]::Throw)
-    $il.MarkLabel($registered)
-    $il.BeginFinallyBlock()
-    foreach ($local in @($nameLocals) + @($descriptorLocals)) {
-        $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $local)
-        $il.Emit([Reflection.Emit.OpCodes]::Call, $freeString)
-    }
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $methodsLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $free)
-    $noClass = $il.DefineLabel()
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $classLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Brfalse, $noClass)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $envLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Ldloc, $classLocal)
-    $il.Emit([Reflection.Emit.OpCodes]::Call, $jniMethods.DeleteLocalRef)
-    $il.MarkLabel($noClass)
-    $il.EndExceptionBlock()
-    $il.Emit([Reflection.Emit.OpCodes]::Ret)
+    $bind = Add-JniRegistration $jniType $callbacks
     [void]$jniType.CreateType()
     $bind
 }
@@ -3068,6 +3264,26 @@ function New-PscSurfaceImage {
     return $image
 }
 
+function New-PscSpeechImage {
+    # The text to speech service, with PSC's own bridge to Android's classes.
+    param([string] $Compiler,[string] $Directory)
+    $api = & $Compiler -Mode Api -ErrorAction Stop
+    $unit = @($api.FacultyUnits | Where-Object Name -ceq 'AndroidSpeech')
+    if ($unit.Count -ne 1) { throw 'This Surface speaks for other apps, which needs a PSC with the AndroidSpeech faculty.' }
+    $document = $api.OpenDocument($Compiler)
+    $source = Join-Path $script:RepositoryRoot 'scripts/speech/SpeechService.ps1'
+    $names = @($unit[0].Declarations) + 'AndroidSpeechService'
+    $parts = @(foreach ($name in $unit[0].Declarations) {
+        $found = @($document.Query('Declaration',$name,'',8) | Where-Object { $_.Target -is [Management.Automation.Language.TypeDefinitionAst] -and $_.Target.Name -ceq $name })
+        if ($found.Count -ne 1) { throw "The supplied PSC source needs one $name class." }
+        $found[0].Target.Extent.Text
+    }) + [IO.File]::ReadAllText($source)
+    $errors = $null
+    $scope = [Management.Automation.Language.Parser]::ParseInput(($parts -join "`n"),$source,[ref]$null,[ref]$errors)
+    if ($errors) { throw $errors[0] }
+    return New-PscDeclarationImage $Compiler $Directory 'Pwsh.Speech' $scope $names
+}
+
 function New-PscStockApps {
     param([string] $Compiler,[string] $Directory)
     $stage=[IO.Directory]::CreateTempSubdirectory('subsystem-stock-')
@@ -3131,7 +3347,7 @@ function New-PscShellImages {
 }
 
 function New-ManagedHostAssemblyBytes {
-    param([type] $ShellType,[type] $SurfaceType)
+    param([type] $ShellType,[type] $SurfaceType,[type] $SpeechType)
     # Dev.MansfieldPlumbing.Pwsh: the managed entries the emitted native host
     # reaches through coreclr_create_delegate. It references SMA and CoreLib
     # only; no Android binding assembly is loaded or referenced.
@@ -3163,11 +3379,20 @@ function New-ManagedHostAssemblyBytes {
             New-StaticCall $logWrite @((New-ClrConstant $Priority ([int])), (New-ClrConstant 'Pwsh' ([string])), $Text) }
         $mark = { param([string] $Text) & $log $infoPriority (New-ClrConstant $Text ([string])) }
 
+        # The activity and the speech service can both be starting. One of them
+        # sets the resolver and copies the scripts, and the other waits.
+        $turn = New-ClrConstant 'Dev.MansfieldPlumbing.Pwsh start' ([string])
+        $oneAtATime = { param([Linq.Expressions.Expression] $Work)
+            New-ClrBlock @() @(
+                (New-StaticCall (Get-ExactMethod ([Threading.Monitor]) 'Enter' @([object])) @([Linq.Expressions.Expression]::Convert($turn,[object]))),
+                [Linq.Expressions.Expression]::TryFinally($Work,
+                    (New-StaticCall (Get-ExactMethod ([Threading.Monitor]) 'Exit' @([object])) @([Linq.Expressions.Expression]::Convert($turn,[object]))))) }
         $rs = [Management.Automation.Runspaces.RunspaceFactory]
         # Borrowed for this NativeActivity invocation; never publish one
         # process-global current Activity. native_activity.h owns its lifetime.
         $nativeActivity = [Linq.Expressions.Expression]::Parameter([IntPtr], 'nativeActivity')
         $shell = [Linq.Expressions.Expression]::Parameter([object], 'shell')
+        $scriptName = [Linq.Expressions.Expression]::Parameter([string], 'scriptName')
         $openShell = New-ClrConstant $null ([object])
         if ($ShellType) {
             $openShell = New-StaticCall (Get-ExactMethod $ShellType 'Open' @([string])) @(
@@ -3271,6 +3496,7 @@ function New-ManagedHostAssemblyBytes {
             $assetLength = & $import 'AAsset_getLength64' ([long]) @([IntPtr])
             $assetRead = & $import 'AAsset_read' ([int]) @([IntPtr], [byte[]], [IntPtr])
             $closeAsset = & $import 'AAsset_close' ([void]) @([IntPtr])
+            $managerFromJava = & $import 'AAssetManager_fromJava' ([IntPtr]) @([IntPtr], [IntPtr])
             $assetType.CreateType() | Out-Null
             $streamingMode = 2   # AASSET_MODE_STREAMING
 
@@ -3345,7 +3571,7 @@ function New-ManagedHostAssemblyBytes {
                 (New-ClrAssign $appDirVar (New-StaticCall $combine @($filesVar, (New-ClrConstant 'app-scripts' ([string]))))),
                 (New-ClrAssign $userDirVar (New-StaticCall $combine @($filesVar, (New-ClrConstant 'scripts' ([string]))))),
                 (New-ClrAssign $markerVar (New-StaticCall $combine @($appDirVar, (New-ClrConstant '.assets' ([string]))))),
-                [Linq.Expressions.Expression]::IfThen(
+                (& $oneAtATime ([Linq.Expressions.Expression]::IfThen(
                     [Linq.Expressions.Expression]::Not([Linq.Expressions.Expression]::AndAlso(
                         (New-StaticCall (Get-ExactMethod ([IO.File]) 'Exists' @([string])) @($markerVar)),
                         (New-StaticCall (Get-ExactMethod ([string]) 'Equals' @([string], [string])) @(
@@ -3360,7 +3586,7 @@ function New-ManagedHostAssemblyBytes {
                             (New-ClrCall (New-StaticCall $extract @(
                                 (New-StaticCall (Get-ExactMethod ([Runtime.InteropServices.Marshal]) 'ReadIntPtr' @([IntPtr], [int])) @($nativeActivity, (New-ClrConstant $assetManagerOffset ([int])))),
                                 $appDirVar)) (Get-ExactMethod ([int]) 'ToString' @()))))),
-                        (New-StaticCall (Get-ExactMethod ([IO.File]) 'WriteAllText' @([string], [string])) @($markerVar, (New-ClrConstant $assets.Sha256 ([string]))))))),
+                        (New-StaticCall (Get-ExactMethod ([IO.File]) 'WriteAllText' @([string], [string])) @($markerVar, (New-ClrConstant $assets.Sha256 ([string]))))))))),
                 (New-StaticCall $createDir @($userDirVar)),
                 (New-StaticCall $setEnv @((New-ClrConstant 'PWSH_APP_SCRIPTS' ([string])), $appDirVar)),
                 (New-StaticCall $setEnv @((New-ClrConstant 'PWSH_USER_SCRIPTS' ([string])), $userDirVar)),
@@ -3370,7 +3596,7 @@ function New-ManagedHostAssemblyBytes {
                         [Linq.Expressions.Expression]::Coalesce(
                             (New-StaticCall (Get-ExactMethod ([Environment]) 'GetEnvironmentVariable' @([string])) @((New-ClrConstant 'PATH' ([string])))),
                             (New-ClrConstant '' ([string]))))))))),
-                (New-ClrAssign $profileVar (New-StaticCall $combine @($appDirVar, (New-ClrConstant 'Start-Console.ps1' ([string]))))),
+                (New-ClrAssign $profileVar (New-StaticCall $combine @($appDirVar, $scriptName))),
                 (New-ClrAssign $startCommand (New-ClrCall (New-ClrProperty $sessionState (Get-ExactProperty ([Management.Automation.Runspaces.SessionStateProxy]) 'InvokeCommand')) `
                     (Get-ExactMethod ([Management.Automation.CommandInvocationIntrinsics]) 'GetCommand' @([string], [Management.Automation.CommandTypes])) @(
                         $profileVar, (New-ClrConstant ([Management.Automation.CommandTypes]::ExternalScript) ([Management.Automation.CommandTypes]))))),
@@ -3385,7 +3611,7 @@ function New-ManagedHostAssemblyBytes {
                         [Linq.Expressions.Expression]::Condition(
                             [Linq.Expressions.Expression]::GreaterThan((New-ClrProperty $profileErrors (Get-ExactProperty $errorCollection 'Count')), (New-ClrConstant 0 ([int]))),
                             (New-ClrCall $firstError (Get-ExactMethod ([Management.Automation.ErrorRecord]) 'ToString' @())),
-                            (New-ClrConstant 'Start-Console.ps1 reported one or more PowerShell errors.' ([string]))))))))
+                            (New-ClrConstant 'The start script reported one or more PowerShell errors.' ([string]))))))))
         }
         # CreateDefault2 imports only Microsoft.PowerShell.Core. The three
         # command assemblies are admitted by the store, loaded by identity
@@ -3449,7 +3675,7 @@ function New-ManagedHostAssemblyBytes {
                 [Linq.Expressions.Expression]::Equal($nativeActivity, [Linq.Expressions.Expression]::Default([IntPtr])),
                 [Linq.Expressions.Expression]::Throw((New-ClrNew ([ArgumentNullException].GetConstructor([type[]]@([string]))) @(
                     (New-ClrConstant 'nativeActivity' ([string])))))),
-            (New-StaticCall $ensureResolver),
+            (& $oneAtATime (New-StaticCall $ensureResolver)),
             (& $mark 'GATE2B managed resolution complete'),
             (& $mark 'GATE2C CreateDefault2'),
             (New-ClrAssign $issVar (New-StaticCall (Get-ExactMethod ([Management.Automation.Runspaces.InitialSessionState]) 'CreateDefault2' @()))),
@@ -3481,9 +3707,12 @@ function New-ManagedHostAssemblyBytes {
             $resultVar)
         # Keep SMA references inside Run. The caller can open the compiled
         # shell and its preferences before JIT compilation of this method.
-        $run = Add-PersistedMethod $nativeHostType 'Run' ([Reflection.MethodAttributes]'Private,Static,HideBySig') ([int]) @([IntPtr],[object]) `
-            ([Func[IntPtr,object,int]]) @($nativeActivity,$shell) (New-ClrBlock (@($issVar, $runspaceVar, $shellVar, $resultVar, $filesVar, $profileVar, $moduleShell, $profileShell, $stateShell, $startCommand) +
+        # Run is the activity's. The speech service runs a script of its own.
+        $runScript = Add-PersistedMethod $nativeHostType 'RunScript' ([Reflection.MethodAttributes]'Private,Static,HideBySig') ([int]) @([IntPtr],[object],[string]) `
+            ([Func[IntPtr,object,string,int]]) @($nativeActivity,$shell,$scriptName) (New-ClrBlock (@($issVar, $runspaceVar, $shellVar, $resultVar, $filesVar, $profileVar, $moduleShell, $profileShell, $stateShell, $startCommand) +
                 $(if ($Startup -eq 'ConsoleHost') { @($appDirVar, $userDirVar, $markerVar) } else { @() })) @($try))
+        $run = Add-PersistedMethod $nativeHostType 'Run' ([Reflection.MethodAttributes]'Private,Static,HideBySig') ([int]) @([IntPtr],[object]) `
+            ([Func[IntPtr,object,int]]) @($nativeActivity,$shell) (New-StaticCall $runScript @($nativeActivity,$shell,(New-ClrConstant 'Start-Console.ps1' ([string]))))
         # RunPowerShell returns the HResult of any exception, and the native
         # host logs it. Report the underlying error inside its own try so the
         # outer HResult comes back even if the diagnostic cannot be logged.
@@ -3550,15 +3779,22 @@ function New-ManagedHostAssemblyBytes {
             $start = Add-SettingsEntry $nativeHostType $panel $run $logWrite $SurfaceType
             $peerMark = if ($SurfaceType) { 'PEERS REGISTERED 6' } else { 'PEERS REGISTERED 3' }
         }
-        [void](Add-PersistedMethod $nativeHostType 'RunPowerShell' ([Reflection.MethodAttributes]'Public,Static,HideBySig') ([int]) @([IntPtr]) `
-            ([Func[IntPtr,int]]) @($nativeActivity) ([Linq.Expressions.Expression]::TryCatch((New-ClrBlock @($initial) @(
+        $prepare = Add-PersistedMethod $nativeHostType 'PrepareEnvironment' ([Reflection.MethodAttributes]'Private,Static,HideBySig') ([void]) @() `
+            ([Action]) @() (New-ClrBlock @() @(
                 # Set this before the separate Run method can JIT/load SMA.
                 # lib/Telemetry.cs: its static constructor returns before
                 # creating an Application Insights client when opted out.
                 (New-StaticCall $setEnvironment @(
                     (New-ClrConstant 'POWERSHELL_TELEMETRY_OPTOUT' ([string])),
                     (New-ClrConstant '1' ([string])))),
-                $initializeEnvironment,
+                $initializeEnvironment))
+        if ($SpeechType) {
+            if ($Startup -ne 'ConsoleHost') { throw 'The speech service needs -Startup ConsoleHost, which carries its start script.' }
+            Add-SpeechEntry $module $nativeHostType $SpeechType $SurfaceType $runScript $prepare $logWrite $managerFromJava $assetManagerOffset
+        }
+        [void](Add-PersistedMethod $nativeHostType 'RunPowerShell' ([Reflection.MethodAttributes]'Public,Static,HideBySig') ([int]) @([IntPtr]) `
+            ([Func[IntPtr,int]]) @($nativeActivity) ([Linq.Expressions.Expression]::TryCatch((New-ClrBlock @($initial) @(
+                (New-StaticCall $prepare),
                 (New-StaticCall $bindPeers @($nativeActivity)),
                 (& $mark $peerMark),
                 (New-ClrAssign $initial $openShell),
@@ -3582,6 +3818,7 @@ function Add-GeneratedAssemblyCandidates {
     $generated = [ordered]@{}
     $shellType = $null
     $surfaceType = $null
+    $speechType = $null
     if ($PscPath -and $Startup -eq 'ConsoleHost') {
         $shell = New-PscShellImages -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
             -Directory ([IO.Path]::GetDirectoryName($script:ApkPath))
@@ -3591,6 +3828,14 @@ function Add-GeneratedAssemblyCandidates {
                 ([IO.Path]::GetDirectoryName($script:ApkPath)) (Resolve-Path -LiteralPath $SurfacePath).ProviderPath
             $surfaceType = $appImage.Assembly.GetType('Surface',$true)
             $generated['Pwsh.Surface.dll'] = $appImage.Bytes
+            # A Surface with these static methods can speak for other apps.
+            if ($Architecture -eq 'arm64' -and $surfaceType.GetMethod('SpeechBegin')) {
+                $speech = New-PscSpeechImage (Resolve-Path -LiteralPath $PscPath).ProviderPath ([IO.Path]::GetDirectoryName($script:ApkPath))
+                $speechType = $speech.Assembly.GetType('AndroidSpeechService',$true)
+                $generated['Pwsh.Speech.dll'] = $speech.Bytes
+                # What Android's settings call it: the app's own name for itself.
+                $script:BuildContext.Speech = [string][Activator]::CreateInstance($surfaceType).Labels()[0]
+            }
         }
         if ($Architecture -eq 'arm64') {
             $script:BuildContext.Geometry = New-PscGeometryLibrary (Resolve-Path -LiteralPath $PscPath).ProviderPath `
@@ -3604,7 +3849,7 @@ function Add-GeneratedAssemblyCandidates {
         $stock=New-PscStockApps (Resolve-Path -LiteralPath $PscPath).ProviderPath ([IO.Path]::GetDirectoryName($script:ApkPath))
         foreach ($entry in $stock.GetEnumerator()) { $generated.Add($entry.Key,$entry.Value) }
     }
-    $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -ShellType $shellType -SurfaceType $surfaceType
+    $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -ShellType $shellType -SurfaceType $surfaceType -SpeechType $speechType
     foreach ($item in $generated.GetEnumerator()) {
         $script:BuildContext.PayloadCandidates.Add([pscustomobject]@{
             Name = $item.Key
@@ -3629,6 +3874,7 @@ function Invoke-SelectionStep {
     if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Shell.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll','PowerPad.Document.dll','Pwsh.Stock.Cube.dll' }
     if ($SurfacePath) { $manifest += 'Pwsh.Surface.dll' }
     Add-GeneratedAssemblyCandidates
+    if ($script:BuildContext.Contains('Speech')) { $manifest += 'Pwsh.Speech.dll' }
 
     $selected = [ordered]@{}
     $missing = [System.Collections.Generic.List[string]]::new()
@@ -6694,6 +6940,11 @@ function Get-NativeActivityFieldOffset {
     throw "ANativeActivity has no field '$Field'."
 }
 
+function Get-SpeechStartExport {
+    $parts = @(foreach ($part in ($script:PackageName + '.' + $script:SpeechServiceClass).Split('.')) { $part.Replace('_','_1') })
+    'Java_' + ($parts -join '_') + '_start'
+}
+
 function New-NativeHostLibrary {
     <#
         Gate 2a: libpwsh-host.so owns CoreCLR start-up. ANativeActivity_onCreate
@@ -6784,7 +7035,17 @@ function New-NativeHostLibrary {
         probeTable    = @{ Bytes = $table; Pointers = @($tablePointers) }
     }
     $writable['runPowerShell'] = [byte[]]::new($ps)
+    # The speech service starts the runtime as the activity does, so on arm64
+    # both call one function for it. The slots hold what call-data calls.
+    $speech = $script:BuildContext.Contains('Speech')
+    if ($speech) {
+        $data['speechMethodName'] = & $ascii 'StartSpeech'
+        $data['fmtSpeechDelegate'] = & $ascii 'SPEECH coreclr_create_delegate failed 0x%08x'
+        $writable['startSpeech'] = [byte[]]::new($ps)
+        $writable['jniCall'] = [byte[]]::new($ps)
+    }
     if ($Architecture -eq 'arm64') {
+        $writable['runtimeStart'] = @{ Bytes = [byte[]]::new($ps); Pointers = @(@{ At = 0; Target = 'pwsh_runtime_start' }) }
         # 2^32 - 0x50575348. CMP (immediate) holds 12 bits, so the A64 host adds
         # this to Admit's result and tests the low word for zero instead.
         $writable['admitComplement'] = [BitConverter]::GetBytes([uint64]([uint64]0x100000000 - 0x50575348))
@@ -6802,20 +7063,22 @@ function New-NativeHostLibrary {
         @{ Op = 'lea-data'; Rd = 2; Data = $format },
         @{ Op = 'call-import'; Import = '__android_log_print'; Args = 4; Variadic = $true },
         @{ Op = 'b'; Label = 'done' }) }
-    $onCreate = @(
+    # int pwsh_runtime_start(const char* filesDirectory): 0 once the runtime and
+    # the managed entries are there, also when an earlier call made them.
+    $runtimeStart = @(
         @{ Op = 'stp-pre'; Rt = 29; Rt2 = 30; Offset = -32 },
         @{ Op = 'add-imm'; Rd = 29; Rn = 31; Imm = 0 },
         @{ Op = 'stp'; Rt = 19; Rt2 = 20; Offset = 16 },
-        @{ Op = 'mov'; Rd = 19; Rm = 0; Is64 = $true },                  # x19 = activity
-        # Android serializes onCreate on the main thread. Only reuse the
-        # process delegate, never a previous activity, peer or JNIEnv.
+        @{ Op = 'mov'; Rd = 19; Rm = 0; Is64 = $true },                  # x19 = filesDirectory
+        # Android serializes activities and services on the main thread. Only
+        # reuse the process delegate, never a previous activity, peer or JNIEnv.
         @{ Op = 'load64-data'; Rd = 0; Data = 'runPowerShell' },
-        @{ Op = 'cbnz'; Rt = 0; Is64 = $true; Label = 'attach' },
-        # snprintf(baseDirectory, 512, "%s/", activity->internalDataPath)
+        @{ Op = 'cbnz'; Rt = 0; Is64 = $true; Label = 'ready' },
+        # snprintf(baseDirectory, 512, "%s/", filesDirectory)
         @{ Op = 'lea-data'; Rd = 0; Data = 'baseDirectory' },
         @{ Op = 'movz'; Rd = 1; Imm = 512; Is64 = $true },
         @{ Op = 'lea-data'; Rd = 2; Data = 'fmtDirectory' },
-        @{ Op = 'ldr64'; Rt = 3; Rn = 19; Offset = 32 },                  # ANativeActivity: callbacks, vm, env, clazz, internalDataPath
+        @{ Op = 'mov'; Rd = 3; Rm = 19; Is64 = $true },
         @{ Op = 'call-import'; Import = 'snprintf'; Args = 4; Variadic = $true },
         @{ Op = 'cmp-imm32'; Rn = 0; Imm = 512 },
         @{ Op = 'b.hs'; Label = 'directoryFailed' },
@@ -6856,7 +7119,17 @@ function New-NativeHostLibrary {
         @{ Op = 'movz'; Rd = 0; Imm = $info; Is64 = $false },
         @{ Op = 'lea-data'; Rd = 1; Data = 'tag' },
         @{ Op = 'lea-data'; Rd = 2; Data = 'fmtAdmit' },
-        @{ Op = 'call-import'; Import = '__android_log_print'; Args = 4; Variadic = $true },
+        @{ Op = 'call-import'; Import = '__android_log_print'; Args = 4; Variadic = $true }
+    ) + $(if ($speech) { @(
+        # Before RunPowerShell's, whose slot says that everything is there.
+        @{ Op = 'load64-data'; Rd = 0; Data = 'hostHandle' },
+        @{ Op = 'load32-data'; Rd = 1; Data = 'domainId' },
+        @{ Op = 'lea-data'; Rd = 2; Data = 'assemblyName' },
+        @{ Op = 'lea-data'; Rd = 3; Data = 'typeName' },
+        @{ Op = 'lea-data'; Rd = 4; Data = 'speechMethodName' },
+        @{ Op = 'lea-data'; Rd = 5; Data = 'startSpeech' },
+        @{ Op = 'call-import'; Import = 'coreclr_create_delegate'; Args = 6 },
+        @{ Op = 'cbnz'; Rt = 0; Is64 = $false; Label = 'speechDelegateFailed' }) }) + @(
         # Gates 2b/2c, only after gate 2a held in this process:
         # coreclr_create_delegate(hostHandle, domainId, "Pwsh", type, "RunPowerShell", &runPowerShell)
         @{ Op = 'load64-data'; Rd = 0; Data = 'hostHandle' },
@@ -6867,7 +7140,26 @@ function New-NativeHostLibrary {
         @{ Op = 'lea-data'; Rd = 5; Data = 'runPowerShell' },
         @{ Op = 'call-import'; Import = 'coreclr_create_delegate'; Args = 6 },
         @{ Op = 'cbnz'; Rt = 0; Is64 = $false; Label = 'runDelegateFailed' },
-        @{ Op = 'label'; Name = 'attach' },
+        @{ Op = 'label'; Name = 'ready' },
+        @{ Op = 'movz'; Rd = 0; Imm = 0; Is64 = $false },
+        @{ Op = 'b'; Label = 'out' }
+    ) + (& $logFailure 'directoryFailed' 'fmtDirectory2') + (& $logFailure 'contractFailed' 'fmtContract') + (& $logFailure 'initFailed' 'fmtInit') + (& $logFailure 'delegateFailed' 'fmtDelegate') +
+        (& $logFailure 'admitWrong' 'fmtAdmitWrong') + (& $logFailure 'runDelegateFailed' 'fmtRunDelegate') + $(if ($speech) { & $logFailure 'speechDelegateFailed' 'fmtSpeechDelegate' }) + @(
+        @{ Op = 'label'; Name = 'done' },
+        @{ Op = 'movz'; Rd = 0; Imm = 1; Is64 = $false },
+        @{ Op = 'label'; Name = 'out' },
+        @{ Op = 'ldp'; Rt = 19; Rt2 = 20; Offset = 16 },
+        @{ Op = 'ldp-post'; Rt = 29; Rt2 = 30; Offset = 32 },
+        @{ Op = 'ret' })
+
+    $onCreate = @(
+        @{ Op = 'stp-pre'; Rt = 29; Rt2 = 30; Offset = -32 },
+        @{ Op = 'add-imm'; Rd = 29; Rn = 31; Imm = 0 },
+        @{ Op = 'stp'; Rt = 19; Rt2 = 20; Offset = 16 },
+        @{ Op = 'mov'; Rd = 19; Rm = 0; Is64 = $true },                  # x19 = activity
+        @{ Op = 'ldr64'; Rt = 0; Rn = 19; Offset = 32 },                  # ANativeActivity: callbacks, vm, env, clazz, internalDataPath
+        @{ Op = 'call-data'; Data = 'runtimeStart'; Args = 1 },
+        @{ Op = 'cbnz'; Rt = 0; Is64 = $false; Label = 'done' },
         # Log the gate boundary, then RunPowerShell(activity); log its result.
         @{ Op = 'movz'; Rd = 0; Imm = $info; Is64 = $false },
         @{ Op = 'lea-data'; Rd = 1; Data = 'tag' },
@@ -6880,9 +7172,6 @@ function New-NativeHostLibrary {
         @{ Op = 'lea-data'; Rd = 1; Data = 'tag' },
         @{ Op = 'lea-data'; Rd = 2; Data = 'fmtRun' },
         @{ Op = 'call-import'; Import = '__android_log_print'; Args = 4; Variadic = $true },
-        @{ Op = 'b'; Label = 'done' }
-    ) + (& $logFailure 'directoryFailed' 'fmtDirectory2') + (& $logFailure 'contractFailed' 'fmtContract') + (& $logFailure 'initFailed' 'fmtInit') + (& $logFailure 'delegateFailed' 'fmtDelegate') +
-        (& $logFailure 'admitWrong' 'fmtAdmitWrong') + (& $logFailure 'runDelegateFailed' 'fmtRunDelegate') + @(
         @{ Op = 'label'; Name = 'done' },
         @{ Op = 'ldp'; Rt = 19; Rt2 = 20; Offset = 16 },
         @{ Op = 'ldp-post'; Rt = 29; Rt2 = 30; Offset = 32 },
@@ -6923,6 +7212,48 @@ function New-NativeHostLibrary {
         @{ Op = 'ldp-post'; Rt = 29; Rt2 = 30; Offset = 48 },
         @{ Op = 'ret' })
 
+    if ($speech) {
+        # void SpeechService.start(String filesDirectory, AssetManager assets).
+        # JNI functions are reached through the table the environment points at.
+        $jni = { param([string] $Function, [int] $Arguments) @(
+            @{ Op = 'ldr64'; Rt = 9; Rn = 19; Offset = 0 },
+            @{ Op = 'ldr64'; Rt = 9; Rn = 9; Offset = 8 * $script:JniFunctionTable[$Function] },
+            @{ Op = 'lea-data'; Rd = 10; Data = 'jniCall' },
+            @{ Op = 'str64'; Rt = 9; Rn = 10; Offset = 0 },
+            @{ Op = 'mov'; Rd = 0; Rm = 19; Is64 = $true },
+            @{ Op = 'mov'; Rd = 1; Rm = 22; Is64 = $true },
+            $(if ($Function -ceq 'GetStringUTFChars') { @{ Op = 'movz'; Rd = 2; Imm = 0; Is64 = $true } } else { @{ Op = 'mov'; Rd = 2; Rm = 23; Is64 = $true } }),
+            @{ Op = 'call-data'; Data = 'jniCall'; Args = $Arguments }) }
+        $speechStart = @(
+            @{ Op = 'stp-pre'; Rt = 29; Rt2 = 30; Offset = -64 },
+            @{ Op = 'add-imm'; Rd = 29; Rn = 31; Imm = 0 },
+            @{ Op = 'stp'; Rt = 19; Rt2 = 20; Offset = 16 },
+            @{ Op = 'stp'; Rt = 21; Rt2 = 22; Offset = 32 },
+            @{ Op = 'stp'; Rt = 23; Rt2 = 24; Offset = 48 },
+            @{ Op = 'mov'; Rd = 19; Rm = 0; Is64 = $true },              # x19 = JNIEnv
+            @{ Op = 'mov'; Rd = 20; Rm = 1; Is64 = $true },              # x20 = the service
+            @{ Op = 'mov'; Rd = 21; Rm = 3; Is64 = $true },              # x21 = assets
+            @{ Op = 'mov'; Rd = 22; Rm = 2; Is64 = $true }               # x22 = filesDirectory
+        ) + (& $jni 'GetStringUTFChars' 3) + @(
+            @{ Op = 'cbz'; Rt = 0; Is64 = $true; Label = 'out' },
+            @{ Op = 'mov'; Rd = 23; Rm = 0; Is64 = $true },
+            @{ Op = 'call-data'; Data = 'runtimeStart'; Args = 1 },
+            @{ Op = 'mov'; Rd = 24; Rm = 0; Is64 = $false }
+        ) + (& $jni 'ReleaseStringUTFChars' 3) + @(
+            @{ Op = 'cbnz'; Rt = 24; Is64 = $false; Label = 'out' },
+            @{ Op = 'mov'; Rd = 0; Rm = 19; Is64 = $true },
+            @{ Op = 'mov'; Rd = 1; Rm = 20; Is64 = $true },
+            @{ Op = 'mov'; Rd = 2; Rm = 21; Is64 = $true },
+            @{ Op = 'call-data'; Data = 'startSpeech'; Args = 3 },
+            @{ Op = 'label'; Name = 'out' },
+            @{ Op = 'ldp'; Rt = 23; Rt2 = 24; Offset = 48 },
+            @{ Op = 'ldp'; Rt = 21; Rt2 = 22; Offset = 32 },
+            @{ Op = 'ldp'; Rt = 19; Rt2 = 20; Offset = 16 },
+            @{ Op = 'ldp-post'; Rt = 29; Rt2 = 30; Offset = 64 },
+            @{ Op = 'ret' })
+        Test-A64CallAbi -Steps $speechStart -Parameters 4 -Name 'SpeechService.start'
+    }
+    Test-A64CallAbi -Steps $runtimeStart -Parameters 1 -Name 'pwsh_runtime_start'
     Test-A64CallAbi -Steps $onCreate -Parameters 3 -Name 'ANativeActivity_onCreate'
     Test-A64CallAbi -Steps $probe -Parameters 3 -Name 'pwsh_assembly_probe'
     }
@@ -7214,6 +7545,9 @@ function New-NativeHostLibrary {
     }
 
     $functions = [ordered]@{ 'ANativeActivity_onCreate' = $onCreate; 'pwsh_assembly_probe' = $probe }
+    if ($Architecture -eq 'arm64') { $functions['pwsh_runtime_start'] = $runtimeStart }
+    # The name Java looks for: underscores inside a part are written _1.
+    if ($speech) { $functions[(Get-SpeechStartExport)] = $speechStart }
     $hostIsa = if ($Architecture -eq 'arm32') { 'T32' } else { '' }
     $library = New-ElfCodeLibrary -Soname 'libpwsh-host.so' -Needed @('libc.so', 'liblog.so', 'libcoreclr.so', $StoreLibrary) `
         -Functions $functions -Data $data -WritableData $writable -PageSize $PageSize -InstructionSet $hostIsa -NoDelete
@@ -7243,8 +7577,9 @@ function Assert-NativeAdmissionApk {
     $abi = $script:Target.Abi
     $forbidden = @($EntryNames | Where-Object { $_ -like '*/libmonodroid.so' -or $_ -like '*/libxamarin-app.so' })
     if ($forbidden.Count) { throw "The NativeActivity APK carries Xamarin entries: $($forbidden -join ', ')" }
-    if (@($EntryNames | Where-Object { $_ -like '*.dex' }).Count -ne 2 -or
-        'classes.dex' -notin $EntryNames -or 'classes2.dex' -notin $EntryNames) { throw 'The APK must contain the owned activity peer and pinned runtime crypto DEX only.' }
+    $speech = $script:BuildContext.Contains('Speech')
+    $dex = @('classes.dex', 'classes2.dex') + @(if ($speech) { 'classes3.dex' })
+    if ((@($EntryNames | Where-Object { $_ -like '*.dex' } | Sort-Object) -join ',') -cne ($dex -join ',')) { throw 'The APK must contain the owned activity peer, the pinned runtime crypto DEX and, with a speech service, its peer only.' }
     if ("lib/$abi/libpwsh-host.so" -notin $EntryNames) { throw "The NativeActivity APK lacks lib/$abi/libpwsh-host.so." }
 
     $manifest = Test-BinaryAxml -Document ([byte[]]$script:BuildContext.AndroidManifest.Bytes)
@@ -7258,14 +7593,18 @@ function Assert-NativeAdmissionApk {
     }
     elseif ($application.Attributes.Contains('debuggable') -or @($manifest.Strings) -ccontains 'debuggable') { throw 'The release NativeActivity manifest carries android:debuggable.' }
     $activity = @($manifest.Elements | Where-Object Name -eq 'activity')
-    if ($activity.Count -ne 1 -or $activity[0].Attributes['name'] -cne "$($script:PackageName).$($script:ActivityClassName)") { throw 'The manifest activity is not the owned NativeActivity subclass.' }
+    $owned = @($script:ActivityClassName) + @(if ($speech) { 'SpeechCheck', 'SpeechSample' })
+    if ((@($activity | ForEach-Object { $_.Attributes['name'] }) -join ',') -cne (@($owned | ForEach-Object { "$($script:PackageName).$_" }) -join ',')) { throw 'The manifest declares other activities than the owned ones.' }
+    $service = @($manifest.Elements | Where-Object Name -eq 'service')
+    if ($service.Count -ne [int]$speech -or ($speech -and $service[0].Attributes['name'] -cne "$($script:PackageName).$($script:SpeechServiceClass)")) { throw 'The manifest does not declare exactly the services this build has.' }
+    if ($activity.Count -lt 1 -or $activity[0].Attributes['name'] -cne "$($script:PackageName).$($script:ActivityClassName)") { throw 'The manifest activity is not the owned NativeActivity subclass.' }
     $libName = @($manifest.Elements | Where-Object { $_.Name -eq 'meta-data' -and $_.Attributes['name'] -ceq 'android.app.lib_name' })
     if ($libName.Count -ne 1 -or $libName[0].Attributes['value'] -cne 'pwsh-host') { throw 'The manifest does not name pwsh-host as android.app.lib_name.' }
 
     $library = Read-ElfImage -Image ([byte[]]$script:BuildContext.NativeHost.Bytes)
     $needed = (@($library.Needed) | Sort-Object) -join ','
     if ($needed -cne 'libassembly-store.so,libc.so,libcoreclr.so,liblog.so') { throw "libpwsh-host.so needs $needed; only libc, liblog, libcoreclr and the store library are allowed." }
-    foreach ($export in 'ANativeActivity_onCreate', 'pwsh_assembly_probe') {
+    foreach ($export in @('ANativeActivity_onCreate', 'pwsh_assembly_probe') + @(if ($speech) { Get-SpeechStartExport })) {
         if (-not $library.Resolved.ContainsKey($export)) { throw "libpwsh-host.so does not export $export." }
     }
     foreach ($entry in "lib/$abi/libcoreclr.so", "lib/$abi/libassembly-store.so") {
@@ -8280,6 +8619,7 @@ function Get-StartupScriptAssets {
     $files.Add((Join-Path $root 'scripts/console/Start-Console.ps1'))
     $files.Add((Join-Path $root 'scripts/console/SessionInfo.ps1'))
     $files.Add((Join-Path $root 'scripts/console/ConsoleFunctions.ps1'))
+    if ($script:BuildContext.Contains('Speech')) { $files.Add((Join-Path $root 'scripts/speech/Start-Speech.ps1')) }
     $files.Add((Join-Path $root 'modules/Console.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleSession.psm1'))
     $files.Add((Join-Path $root 'modules/ShellProfiles.psm1'))
@@ -8467,6 +8807,7 @@ function Invoke-AssembleStep {
     }
 
     & $add 'AndroidManifest.xml' ([byte[]]$script:BuildContext.AndroidManifest.Bytes) $false 0
+    $speech = $script:BuildContext.Contains('Speech')
     $adaptiveIcon = New-LauncherDrawableAxml -ForegroundResourceId 0x7f010001 -BackgroundResourceId 0x7f020000
     $adaptiveReport = Test-BinaryAxml -Document $adaptiveIcon
     $adaptiveAttributeIds = Assert-ManifestAttributeIds -Report $adaptiveReport
@@ -8477,12 +8818,15 @@ function Invoke-AssembleStep {
         -IconPath 'res/mipmap-anydpi-v26/ic_launcher.xml' `
         -ForegroundPath 'res/mipmap-nodpi-v4/ic_launcher_foreground.png' `
         -BannerPath 'res/mipmap-anydpi-v26/ic_tv_banner.xml' `
-        -BackgroundColor ([uint32]4278926638)) $true 4
+        -BackgroundColor ([uint32]4278926638) `
+        -SpeechPath $(if ($speech) { 'res/xml/speech_service.xml' } else { '' })) $true 4
+    if ($speech) { & $add 'res/xml/speech_service.xml' (New-SpeechServiceAxml) $false 0 }
     & $add 'res/mipmap-anydpi-v26/ic_launcher.xml' $adaptiveIcon $false 0
     & $add 'res/mipmap-anydpi-v26/ic_tv_banner.xml' $tvBanner $false 0
     & $add 'res/mipmap-nodpi-v4/ic_launcher_foreground.png' (Import-LibSourceBytes -Path 'ic_launcher.png') $true 4
     & $add 'classes.dex' ([byte[]]$script:BuildContext.PeerDex.Bytes) $false 0
     & $add 'classes2.dex' (Get-NativePayload -PackageId $runtimePack -EntryPath "runtimes/$($script:Target.Rid)/native/libSystem.Security.Cryptography.Native.Android.dex") $false 0
+    if ($speech) { & $add 'classes3.dex' (New-SpeechPeerDex) $false 0 }
     & $add "lib/$abi/libpwsh-host.so" ([byte[]]$script:BuildContext.NativeHost.Bytes) $false 0
     & $add "lib/$abi/libassembly-store.so" ([byte[]]$script:BuildContext.StoreLibrary.Bytes) $false 0
     if ($script:BuildContext.Contains('Geometry')) {
@@ -8869,7 +9213,7 @@ function New-ResStringPool {
 
 function New-ResourceTable {
     <#
-        A resources.arsc holding one package (0x7f) with two types. The mipmap
+        A resources.arsc holding one package (0x7f) with two or three types. The mipmap
         type has three configurations: mipmap/ic_launcher is an anydpi-v26 adaptive-icon XML
         at resource id 0x7f010000; mipmap/ic_launcher_foreground is its nodpi
         bitmap artwork at 0x7f010001; mipmap/ic_tv_banner at 0x7f010002
@@ -8884,12 +9228,16 @@ function New-ResourceTable {
         [Parameter(Mandatory)][string] $IconPath,
         [Parameter(Mandatory)][string] $ForegroundPath,
         [Parameter(Mandatory)][string] $BannerPath,
-        [Parameter(Mandatory)][uint32] $BackgroundColor
+        [Parameter(Mandatory)][uint32] $BackgroundColor,
+        # With a speech service, a third type: xml/speech_service at 0x7f030000.
+        [string] $SpeechPath = ''
     )
 
-    $valueStrings = New-ResStringPool -Strings @($IconPath, $ForegroundPath, $BannerPath)
-    $typeStrings  = New-ResStringPool -Strings @('mipmap', 'color')
-    $keyStrings   = New-ResStringPool -Strings @('ic_launcher', 'ic_launcher_foreground', 'ic_tv_banner', 'ic_launcher_background')
+    $types = @('mipmap', 'color') + @(if ($SpeechPath) { 'xml' })
+    $keys = @('ic_launcher', 'ic_launcher_foreground', 'ic_tv_banner', 'ic_launcher_background') + @(if ($SpeechPath) { 'speech_service' })
+    $valueStrings = New-ResStringPool -Strings (@($IconPath, $ForegroundPath, $BannerPath) + @(if ($SpeechPath) { $SpeechPath }))
+    $typeStrings  = New-ResStringPool -Strings $types
+    $keyStrings   = New-ResStringPool -Strings $keys
 
     # ResTable_typeSpec: id 1, three entries, no configuration flags.
     $spec = [System.IO.MemoryStream]::new()
@@ -8899,13 +9247,30 @@ function New-ResourceTable {
     $w.Write([uint32]0); $w.Write([uint32]0); $w.Write([uint32]0)
     $w.Flush()
 
-    # ResTable_typeSpec: id 2, one color entry.
-    $colorSpec = [System.IO.MemoryStream]::new()
-    $w = [System.IO.BinaryWriter]::new($colorSpec)
-    $w.Write([uint16]0x0202); $w.Write([uint16]16); $w.Write([uint32]20)
-    $w.Write([byte]2); $w.Write([byte]0); $w.Write([uint16]0); $w.Write([uint32]1)
-    $w.Write([uint32]0)
-    $w.Flush()
+    # A type with one entry: its ResTable_typeSpec, and its ResTable_type for
+    # every configuration.
+    function New-SingleTypeChunks([byte] $Id, [uint32] $Key, [byte] $DataType, [uint32] $Data) {
+        $configSize = 64
+        $headerSize = 20 + $configSize
+        $entriesStart = $headerSize + 4
+        $chunks = [System.IO.MemoryStream]::new()
+        $cw = [System.IO.BinaryWriter]::new($chunks)
+        $cw.Write([uint16]0x0202); $cw.Write([uint16]16); $cw.Write([uint32]20)
+        $cw.Write($Id); $cw.Write([byte]0); $cw.Write([uint16]0); $cw.Write([uint32]1)
+        $cw.Write([uint32]0)
+        $cw.Write([uint16]0x0201); $cw.Write([uint16]$headerSize); $cw.Write([uint32]($entriesStart + 16))
+        $cw.Write($Id); $cw.Write([byte]0); $cw.Write([uint16]0)
+        $cw.Write([uint32]1); $cw.Write([uint32]$entriesStart)
+        $config = [byte[]]::new($configSize)
+        [BitConverter]::GetBytes([uint32]$configSize).CopyTo($config, 0)
+        $cw.Write($config)
+        $cw.Write([uint32]0)
+        $cw.Write([uint16]8); $cw.Write([uint16]0); $cw.Write($Key)
+        $cw.Write([uint16]8); $cw.Write([byte]0); $cw.Write($DataType)
+        $cw.Write($Data)
+        $cw.Flush()
+        return ,$chunks.ToArray()
+    }
 
     function New-IconTypeChunk {
         param(
@@ -8945,28 +9310,14 @@ function New-ResourceTable {
 
     # The adaptive-icon inflater requires a resource reference for its
     # background. A color resource is drawable through Resources.getDrawable.
-    $configSize = 64
-    $headerSize = 20 + $configSize
-    $entriesStart = $headerSize + 4
-    $colorType = [System.IO.MemoryStream]::new()
-    $w = [System.IO.BinaryWriter]::new($colorType)
-    $w.Write([uint16]0x0201); $w.Write([uint16]$headerSize); $w.Write([uint32]($entriesStart + 16))
-    $w.Write([byte]2); $w.Write([byte]0); $w.Write([uint16]0)
-    $w.Write([uint32]1); $w.Write([uint32]$entriesStart)
-    $config = [byte[]]::new($configSize)
-    [BitConverter]::GetBytes([uint32]$configSize).CopyTo($config, 0)
-    $w.Write($config)
-    $w.Write([uint32]0)
-    $w.Write([uint16]8); $w.Write([uint16]0); $w.Write([uint32]3)
-    $w.Write([uint16]8); $w.Write([byte]0); $w.Write([byte]0x1c) # TYPE_INT_COLOR_ARGB8
-    $w.Write($BackgroundColor)
-    $w.Flush()
+    $single = @(, (New-SingleTypeChunks -Id 2 -Key 3 -DataType 0x1c -Data $BackgroundColor)) # TYPE_INT_COLOR_ARGB8
+    if ($SpeechPath) { $single += , (New-SingleTypeChunks -Id 3 -Key 4 -DataType 0x03 -Data 3) }  # TYPE_STRING
 
     # ResTable_package: 288-byte header, then type and key pools, then chunks.
     $packageHeaderSize = 288
     $typeStringsOffset = $packageHeaderSize
     $keyStringsOffset = $typeStringsOffset + $typeStrings.Length
-    $packageSize = $keyStringsOffset + $keyStrings.Length + $spec.Length + $iconType.Length + $foregroundType.Length + $bannerType.Length + $colorSpec.Length + $colorType.Length
+    $packageSize = $keyStringsOffset + $keyStrings.Length + $spec.Length + $iconType.Length + $foregroundType.Length + $bannerType.Length + ($single | ForEach-Object Length | Measure-Object -Sum).Sum
     $package = [System.IO.MemoryStream]::new()
     $w = [System.IO.BinaryWriter]::new($package)
     $w.Write([uint16]0x0200); $w.Write([uint16]$packageHeaderSize); $w.Write([uint32]$packageSize)
@@ -8976,12 +9327,12 @@ function New-ResourceTable {
     if ($nameBytes.Length -gt 254) { throw "Package name '$PackageName' exceeds 127 UTF-16 units." }
     $nameBytes.CopyTo($name, 0)
     $w.Write($name)
-    $w.Write([uint32]$typeStringsOffset); $w.Write([uint32]2)
-    $w.Write([uint32]$keyStringsOffset); $w.Write([uint32]4)
+    $w.Write([uint32]$typeStringsOffset); $w.Write([uint32]$types.Count)
+    $w.Write([uint32]$keyStringsOffset); $w.Write([uint32]$keys.Count)
     $w.Write([uint32]0)                                              # typeIdOffset
     $w.Write($typeStrings); $w.Write($keyStrings)
     $w.Write($spec.ToArray()); $w.Write($iconType); $w.Write($foregroundType); $w.Write($bannerType)
-    $w.Write($colorSpec.ToArray()); $w.Write($colorType.ToArray())
+    foreach ($chunk in $single) { $w.Write([byte[]]$chunk) }
     $w.Flush()
 
     # ResTable_header.
@@ -9173,6 +9524,31 @@ function New-LauncherDrawableAxml {
     return ,$bytes
 }
 
+function New-SpeechPeerDex {
+    # PSC writes the service and the two activities Android asks for installed
+    # languages and a sample. The libraries are those of the activity's peer.
+    $peer = (Get-PscFaculty -Faculty 'AndroidSpeechPeer').GetType('AndroidSpeechPeer', $true)
+    return ,[byte[]]$peer::Write($script:PackageName, $script:SpeechServiceClass, 'SpeechCheck', 'SpeechSample',
+        [string[]]@('System.Security.Cryptography.Native.Android', 'pwsh-host'), [string[]]@('eng-USA'),
+        'This voice is made on this phone.')
+}
+
+function New-SpeechServiceAxml {
+    # <tts-engine android:settingsActivity="..."/>: attrs.xml's TextToSpeechEngine.
+    # The gear beside the engine in Android's settings opens the app, where the voice is chosen.
+    $android = 'http://schemas.android.com/apk/res/android'
+    $activity = "$($script:PackageName).$($script:ActivityClassName)"
+    $nodes = @(
+        @{ Kind = 'StartNamespace'; Prefix = 'android'; Uri = $android; Line = 1 },
+        @{ Kind = 'Start'; Name = 'tts-engine'; Line = 2; Attributes = @(@{ Namespace = $android; Name = 'settingsActivity'; Text = $activity }) },
+        @{ Kind = 'End'; Name = 'tts-engine'; Line = 2 },
+        @{ Kind = 'EndNamespace'; Prefix = 'android'; Uri = $android; Line = 1 })
+    $bytes = ConvertTo-BinaryAxml -Strings @('settingsActivity', 'tts-engine', 'android', $android, $activity) -ResourceIds ([uint32[]]@(0x01010225)) -Nodes $nodes
+    $report = Test-BinaryAxml -Document $bytes
+    if ((Assert-ManifestAttributeIds -Report $report) -ne 1 -or $report.Elements[0].Attributes['settingsActivity'] -cne $activity) { throw 'The speech service resource does not name the activity.' }
+    return ,$bytes
+}
+
 function New-BinaryAxmlManifest {
     param(
         [Parameter(Mandatory)] [string] $PackageName,
@@ -9274,6 +9650,12 @@ function New-BinaryAxmlManifest {
     $otherStrings = @($otherStrings | Where-Object { $_ -notin 'mono.MonoRuntimeProvider', $providerAuthority, 'provider' })
     $otherStrings += @('android.app.lib_name', $NativeLibraryName)
     if ($DeviceLibrary) { $otherStrings += @('uses-native-library', $DeviceLibrary) }
+    $speech = $script:BuildContext.Contains('Speech')
+    if ($speech) {
+        $otherStrings += @($script:BuildContext.Speech, 'service', "$PackageName.$($script:SpeechServiceClass)", "$PackageName.SpeechCheck", "$PackageName.SpeechSample",
+            'android.intent.action.TTS_SERVICE', 'android.intent.category.DEFAULT', 'android.speech.tts',
+            'android.speech.tts.engine.CHECK_TTS_DATA', 'android.speech.tts.engine.GET_SAMPLE_TEXT')
+    }
 
     $allStrings = $attrNames + $otherStrings
     $android = 'http://schemas.android.com/apk/res/android'
@@ -9392,6 +9774,31 @@ function New-BinaryAxmlManifest {
     Write-StartElem 'meta-data' $meta1Attrs 0
     Write-EndElem 'meta-data' 0
 
+    if ($speech) {
+        # TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE and SERVICE_META_DATA.
+        # Exported, because Android's settings and other apps bind to it.
+        Write-StartElem 'service' @((Attr-String 'label' $script:BuildContext.Speech), (Attr-String 'name' "$PackageName.$($script:SpeechServiceClass)"), (Attr-Bool 'exported' $true)) 19
+        Write-StartElem 'intent-filter' @() 20
+        Write-StartElem 'action' @((Attr-String 'name' 'android.intent.action.TTS_SERVICE')) 21
+        Write-EndElem 'action' 21
+        Write-StartElem 'category' @((Attr-String 'name' 'android.intent.category.DEFAULT')) 22
+        Write-EndElem 'category' 22
+        Write-EndElem 'intent-filter' 20
+        Write-StartElem 'meta-data' @((Attr-String 'name' 'android.speech.tts'), (Attr-Ref 'resource' 0x7f030000)) 23
+        Write-EndElem 'meta-data' 23
+        Write-EndElem 'service' 19
+        # Theme.NoDisplay: both answer in onCreate and are never seen.
+        foreach ($question in @{ Class = 'SpeechCheck'; Action = 'CHECK_TTS_DATA' }, @{ Class = 'SpeechSample'; Action = 'GET_SAMPLE_TEXT' }) {
+            Write-StartElem 'activity' @((Attr-Ref 'theme' 0x01030055), (Attr-String 'name' "$PackageName.$($question.Class)"), (Attr-Bool 'exported' $true)) 24
+            Write-StartElem 'intent-filter' @() 25
+            Write-StartElem 'action' @((Attr-String 'name' "android.speech.tts.engine.$($question.Action)")) 26
+            Write-EndElem 'action' 26
+            Write-StartElem 'category' @((Attr-String 'name' 'android.intent.category.DEFAULT')) 27
+            Write-EndElem 'category' 27
+            Write-EndElem 'intent-filter' 25
+            Write-EndElem 'activity' 24
+        }
+    }
     if ($DeviceLibrary) {
         # API 31 and later: without this element the linker hides the library.
         # required=false keeps the app installable where it is absent.

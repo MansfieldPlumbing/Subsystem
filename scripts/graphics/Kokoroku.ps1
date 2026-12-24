@@ -1204,6 +1204,12 @@ class Surface {
         if ($Voice.StartsWith('b',[StringComparison]::Ordinal)) { return 'en-GB' }
         return 'en-US'
     }
+    # The script that opens the generator, among the person's own scripts.
+    static [string] SpeechScript() { return 'Start-KokorokuLive.ps1' }
+    # Somebody has the generator, or is opening it.
+    static [bool] SpeechReady() { return [KokorokuLink]::Current.Claimed -or [KokorokuLink]::Current.Generator.Length -gt 0 }
+    # This app wants the generator to stay, whoever opened it.
+    static [bool] SpeechKeep() { return [KokorokuLink]::Current.Opened }
     static [int] SpeechBegin([string] $Text,[string] $Voice,[int] $Rate,[int] $Pitch) { return [KokorokuSpeech]::Begin([KokorokuLink]::Current,$Text,$Voice,$Rate,$Pitch) }
     static [int] SpeechRead([int] $Id,[byte[]] $Bytes) { return [KokorokuSpeech]::Read([KokorokuLink]::Current,$Id,$Bytes) }
     static [void] SpeechEnd([int] $Id) { [KokorokuSpeech]::End([KokorokuLink]::Current,$Id) }

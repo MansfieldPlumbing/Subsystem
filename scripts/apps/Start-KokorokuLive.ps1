@@ -31,7 +31,8 @@ $paths = @{
 $missing = @($paths.Values | Where-Object { ![IO.File]::Exists($_) } | Sort-Object)
 if ($missing.Count) { throw "Missing generator files:`n$($missing -join "`n")" }
 if (!$Link) { $Link = [Reflection.Assembly]::Load('Pwsh.Surface').GetType('KokorokuLink',$true)::Current }
-if ($Link.Generator) { throw "The app is already connected to '$($Link.Generator)'." }
+if (!$Link.Claim()) { throw "The app is already connected to '$($Link.Generator)', or opening it." }
+try {
 
 . $paths.Session
 . $paths.System
@@ -131,3 +132,5 @@ finally {
         if ($opened) { [void]$close.Invoke($handle) }
     }
 }
+}
+finally { $Link.Release() }
