@@ -699,6 +699,11 @@ $script:RepositoryLibBaseUrl = 'https://raw.githubusercontent.com/MansfieldPlumb
 $script:LibRootManifestPath = 'manifest.json'
 $script:LibRootManifestSha256 = 'FE9070A9DF882337CCABBF4939B2B4222BAF8103C7B2C8AA2EB6AB915BAD9261'
 $script:LibSourceManifest = $null
+# PSC faculties lowered from -PscPath, loaded on first use.
+$script:PscApi = $null
+$script:PscDocument = $null
+$script:PscFaculties = $null
+$script:PscNativeEncodingType = $null
 
 function Get-LibFileBytes {
     param(
@@ -4477,6 +4482,200 @@ function New-ElfPayloadLibrary {
     }
 }
 
+function New-PscElfPayloadLibrary {
+    # The same one-symbol payload library, written by PSC's ElfEncoding faculty
+    # (PscElfCodeLibrary) instead of New-ElfPayloadLibrary. Returns $null
+    # without -PscPath. Test-ElfPayloadLibrary checks either writer's output.
+    param(
+        [Parameter(Mandatory)][string] $Soname,
+        [Parameter(Mandatory)][string] $SymbolName,
+        [Parameter(Mandatory)][byte[]] $Payload,
+        [int] $PageSize = 16384
+    )
+
+    $assembly = Get-PscFaculty -Faculty 'ElfEncoding'
+    if ($null -eq $assembly) { return $null }
+    $elf = Get-ElfConstants
+    $exportType = $assembly.GetType('PscElfExport', $true)
+    $libraryType = $assembly.GetType('PscElfCodeLibrary', $true)
+    $exports = [Array]::CreateInstance($exportType, 1)
+    $exports.SetValue($exportType::CreateData($SymbolName, $Payload), 0)
+    [byte[]]$bytes = $libraryType::Build([int]$script:Target.ElfClass, [uint16]$elf[$script:Target.Machine],
+        [uint32](Get-ElfHeaderFlags), $Soname, $exports, $PageSize)
+    $symbol = (Read-ElfImage -Image $bytes).Resolved[$SymbolName]
+    if ($null -eq $symbol) { throw "PSC's library does not resolve '$SymbolName'." }
+
+    [pscustomobject]@{
+        Bytes         = $bytes
+        PayloadOffset = [long]$symbol.Value
+        SymbolName    = $SymbolName
+        Soname        = $Soname
+    }
+}
+
+function New-PscElfCodeLibrary {
+    <#
+        The same library New-ElfCodeLibrary writes, linked by PSC's
+        PscElfCodeLibrary.Link. Each function is encoded here at offsets from
+        its own start: branches to its labels are final, and every step that
+        reaches an import slot or a data label leaves a placeholder that PSC
+        completes once it has laid the image out. Data labels become hidden
+        exports, so the dynamic symbols stay the functions alone. Returns the
+        same record as New-ElfCodeLibrary, with the addresses PSC chose, or
+        $null without -PscPath or for an instruction set PSC cannot complete.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Soname,
+        [Parameter(Mandatory)][string[]] $Needed,
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Functions,
+        [System.Collections.IDictionary] $Data = @{},
+        [System.Collections.IDictionary] $WritableData = @{},
+        [switch] $NoDelete,
+        [int] $PageSize = 16384,
+        [string] $InstructionSet = ''
+    )
+
+    $isa = if ($InstructionSet) { Get-InstructionSet -Isa $InstructionSet } else { Get-InstructionSet }
+    if ($isa.Id -notin 'A64', 'X64') { return $null }
+    $assembly = Get-PscFaculty -Faculty 'ElfEncoding'
+    if ($null -eq $assembly) { return $null }
+    # A PSC from before PscElfCodeLibrary.Link keeps the local writer.
+    if ($null -eq $assembly.GetType('PscElfPointerSlot', $false)) { return $null }
+    $exportType = $assembly.GetType('PscElfExport', $true)
+    $importType = $assembly.GetType('PscElfImport', $true)
+    $fixupType = $assembly.GetType('PscElfFixup', $true)
+    $kindType = $assembly.GetType('PscElfFixupKind', $true)
+    $slotType = $assembly.GetType('PscElfPointerSlot', $true)
+    $libraryType = $assembly.GetType('PscElfCodeLibrary', $true)
+    $elf = Get-ElfConstants
+
+    $imports = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in $Functions.PSBase.Keys) {
+        foreach ($step in $Functions[$name]) {
+            if ($step['Import'] -and -not $imports.Contains($step['Import'])) { $imports.Add($step['Import']) }
+        }
+    }
+    $importObject = [ordered]@{}
+    foreach ($name in $imports) { $importObject[$name] = $importType::Create($name) }
+
+    # Data first, so fixups and pointer slots can name it.
+    $exportObject = [ordered]@{}
+    foreach ($label in $Data.PSBase.Keys) {
+        $export = $exportType::CreateData($label, [byte[]]$Data[$label]); $export.Hidden = $true
+        $exportObject[$label] = $export
+    }
+    foreach ($label in $WritableData.PSBase.Keys) {
+        if ($exportObject.Contains($label)) { throw "Data label '$label' is defined twice." }
+        $entry = $WritableData[$label]
+        [byte[]] $bytes = if ($entry -is [System.Collections.IDictionary]) { $entry.Bytes } else { $entry }
+        $export = $exportType::CreateWritable($label, $bytes); $export.Hidden = $true
+        $exportObject[$label] = $export
+    }
+    $exports = @($Functions.PSBase.Keys)
+    foreach ($name in $exports) {
+        if ($exportObject.Contains($name)) { throw "'$name' is both a function and a data label." }
+        $exportObject[$name] = $exportType::Create($name, [byte[]]@(0))
+    }
+    foreach ($label in $WritableData.PSBase.Keys) {
+        $entry = $WritableData[$label]
+        if ($entry -isnot [System.Collections.IDictionary]) { continue }
+        $pointers = @($entry.Pointers)
+        $slots = [Array]::CreateInstance($slotType, $pointers.Count)
+        for ($i = 0; $i -lt $pointers.Count; $i++) {
+            if (-not $exportObject.Contains($pointers[$i].Target)) { throw "Writable '$label' points at undefined label '$($pointers[$i].Target)'." }
+            $slots.SetValue($slotType::Create([int]$pointers[$i].At, $exportObject[$pointers[$i].Target]), $i)
+        }
+        $exportObject[$label].Slots = $slots
+    }
+
+    $localLabels = @{}
+    foreach ($name in $exports) {
+        $localLabels[$name] = @{}
+        $size = 0
+        foreach ($step in $Functions[$name]) {
+            if ($step.Op -eq 'label') {
+                if ($localLabels[$name].ContainsKey($step.Name)) { throw "$name defines label '$($step.Name)' twice." }
+                $localLabels[$name][$step.Name] = $size
+            }
+            $size += & $isa.Length -Step $step
+        }
+        $code = [System.Collections.Generic.List[byte]]::new()
+        $fixups = [System.Collections.Generic.List[object]]::new()
+        [long]$pc = 0
+        foreach ($step in $Functions[$name]) {
+            $length = & $isa.Length -Step $step
+            $reach = $null
+            if ($step['Import']) { $reach = $importObject[$step['Import']] }
+            elseif ($step['Data']) {
+                if (-not $exportObject.Contains($step['Data'])) { throw "$name refers to undefined data '$($step['Data'])'." }
+                $reach = $exportObject[$step['Data']]
+            }
+            if ($null -ne $reach) {
+                if ($isa.Id -eq 'X64') {
+                    $kind = 'X64Rip32'; $at = $pc + $length - 4; $target = $pc + $length
+                } else {
+                    $kind = switch ($step.Op) {
+                        'adr-data' { 'A64Adr' }
+                        'lea-data' { 'A64PageAdd' }
+                        'load32-data' { 'A64PageLoad32' }
+                        { $_ -in 'tail', 'call-import', 'call-data', 'load64-data', 'load-got' } { 'A64PageLoad' }
+                        default { throw "No PSC fixup for A64 step '$($step.Op)'." }
+                    }
+                    $at = $pc; $target = if ($kind -eq 'A64Adr') { $pc } else { $pc -band -4096 }
+                }
+                $value = [Enum]::Parse($kindType, $kind)
+                $fixup = if ($step['Import']) { $fixupType::ToImport([int]$at, $value, $reach) } else { $fixupType::ToExport([int]$at, $value, $reach) }
+                $fixups.Add($fixup)
+            } elseif ($step['Label']) {
+                if (-not $localLabels[$name].ContainsKey($step['Label'])) { throw "$name branches to undefined label '$($step['Label'])'." }
+                $target = $localLabels[$name][$step['Label']]
+            } else { $target = 0 }
+            $bytes = [byte[]]@(& $isa.Encode -Step $step -Pc $pc -Target $target)
+            if ($bytes.Length -ne $length) { throw "$($isa.Name) step '$($step.Op)' encoded to $($bytes.Length) bytes, expected $length." }
+            $code.AddRange($bytes)
+            $pc += $length
+        }
+        $exportObject[$name].Code = $code.ToArray()
+        $list = [Array]::CreateInstance($fixupType, $fixups.Count)
+        for ($i = 0; $i -lt $fixups.Count; $i++) { $list.SetValue($fixups[$i], $i) }
+        $exportObject[$name].Fixups = $list
+    }
+
+    $names = @($exportObject.PSBase.Keys)
+    $exportArray = [Array]::CreateInstance($exportType, $names.Count)
+    for ($i = 0; $i -lt $names.Count; $i++) { $exportArray.SetValue($exportObject[$names[$i]], $i) }
+    $importArray = [Array]::CreateInstance($importType, $imports.Count)
+    for ($i = 0; $i -lt $imports.Count; $i++) { $importArray.SetValue($importObject[$imports[$i]], $i) }
+    [uint64]$flags1 = if ($NoDelete) { [uint64]$elf['DF_1_NODELETE'] } else { 0 }
+    $linked = $libraryType::Link([int]$script:Target.ElfClass, [uint16]$elf[$script:Target.Machine], [uint32]0, $Soname,
+        [string[]]$Needed, $exportArray, $importArray, $flags1, $PageSize)
+
+    $address = @{}
+    for ($i = 0; $i -lt $names.Count; $i++) { $address[$names[$i]] = [long]$linked.ExportAt[$i] }
+    $functionOffset = [ordered]@{}
+    $labels = @{}
+    foreach ($name in $exports) {
+        $functionOffset[$name] = $address[$name]
+        $labels[$name] = @{}
+        foreach ($label in $localLabels[$name].PSBase.Keys) { $labels[$name][$label] = $address[$name] + $localLabels[$name][$label] }
+    }
+    $gotSlot = @{}
+    for ($i = 0; $i -lt $imports.Count; $i++) { $gotSlot[$imports[$i]] = [long]$linked.ImportAt[$i] }
+
+    [pscustomobject]@{
+        Bytes     = [byte[]]$linked.Bytes
+        Soname    = $Soname
+        Exports   = $functionOffset
+        Imports   = @($imports)
+        GotSlots  = $gotSlot
+        DataAt    = $address
+        Labels    = $labels
+        Functions = $Functions
+        Isa       = $isa.Id
+        StateBit  = $isa.StateBit
+    }
+}
+
 function New-ElfCodeLibrary {
     <#
         A library with exported functions and imported functions reached through
@@ -4502,6 +4701,11 @@ function New-ElfCodeLibrary {
         # The instruction set of Functions; the target's own when empty.
         [string] $InstructionSet = ''
     )
+
+    # PSC links the library when -PscPath names it and it can complete this
+    # instruction set; this writer stays the fallback and the arm32 path.
+    $psc = New-PscElfCodeLibrary @PSBoundParameters
+    if ($null -ne $psc) { return $psc }
 
     $elf = Get-ElfConstants
     $L = Get-ElfLayout -Class $script:Target.ElfClass
@@ -5318,6 +5522,8 @@ function New-A64MovWide {
     # MOVZ / MOVN: sf opc 100101 hw imm16 Rd
     param([ValidateSet('movz', 'movn')][string] $Op, [ValidateRange(0, 31)][int] $Rd,
           [ValidateRange(0, 65535)][int] $Imm16, [bool] $Is64 = $true)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64MovWide($Op, $Rd, $Imm16, $Is64) }
     $opc = if ($Op -eq 'movz') { 2 } else { 0 }
     [uint32]((([uint32]$Is64) -shl 31) -bor ($opc -shl 29) -bor (0x25 -shl 23) -bor ($Imm16 -shl 5) -bor $Rd)
 }
@@ -5325,12 +5531,16 @@ function New-A64MovWide {
 function New-A64MovRegister {
     # MOV Rd, Rm is ORR Rd, ZR, Rm: sf 01 01010 00 0 Rm 000000 11111 Rd
     param([ValidateRange(0, 30)][int] $Rd, [ValidateRange(0, 30)][int] $Rm, [bool] $Is64 = $true)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64MovRegister($Rd, $Rm, $Is64) }
     [uint32]((([uint32]$Is64) -shl 31) -bor (0x2A000000) -bor ($Rm -shl 16) -bor (31 -shl 5) -bor $Rd)
 }
 
 function New-A64Adr {
     # ADR / ADRP: op immlo 10000 immhi Rd, signed 21-bit immediate
     param([ValidateSet('adr', 'adrp')][string] $Op, [ValidateRange(0, 30)][int] $Rd, [long] $Imm21)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64Adr($Op, $Rd, $Imm21) }
     if ($Imm21 -lt -1048576 -or $Imm21 -gt 1048575) { throw "$Op immediate $Imm21 is out of range." }
     $value = [uint32]($Imm21 -band 0x1FFFFF)
     $opBit = if ($Op -eq 'adrp') { 1 } else { 0 }
@@ -5340,6 +5550,8 @@ function New-A64Adr {
 function New-A64LdrUnsigned {
     # LDR Xt, [Xn, #imm]: 11 111 0 01 01 imm12 Rn Rt, imm12 = offset / 8
     param([ValidateRange(0, 30)][int] $Rt, [ValidateRange(0, 31)][int] $Rn, [ValidateRange(0, 32760)][int] $Offset)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64LoadStore('ldr64', $Rt, $Rn, $Offset) }
     if ($Offset % 8) { throw "LDR offset $Offset is not a multiple of 8." }
     [uint32](0xF9400000u -bor (($Offset / 8) -shl 10) -bor ($Rn -shl 5) -bor $Rt)
 }
@@ -5347,6 +5559,8 @@ function New-A64LdrUnsigned {
 function New-A64BranchRegister {
     # BR / RET: 1101011 0 0 opc 11111 000000 Rn 00000
     param([ValidateSet('br', 'ret')][string] $Op, [ValidateRange(0, 30)][int] $Rn = 30)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64BranchRegister($Op, $Rn) }
     $opc = if ($Op -eq 'ret') { 2 } else { 0 }
     [uint32](0xD61F0000u -bor ($opc -shl 21) -bor ($Rn -shl 5))
 }
@@ -5356,6 +5570,8 @@ function New-A64PairTransfer {
     # opc 10 101 0 mode L imm7 Rt2 Rn Rt; the offset is imm7 * 8.
     param([ValidateSet('stp-pre', 'ldp-post', 'stp', 'ldp')][string] $Op, [ValidateRange(0, 30)][int] $Rt,
           [ValidateRange(0, 30)][int] $Rt2, [ValidateRange(0, 31)][int] $Rn = 31, [int] $Offset)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64PairTransfer($Op, $Rt, $Rt2, $Rn, $Offset) }
     if ($Offset % 8 -or $Offset -lt -512 -or $Offset -gt 504) { throw "$Op offset $Offset is not a multiple of 8 in [-512, 504]." }
     $base = switch ($Op) { 'stp-pre' { 0xA9800000u } 'ldp-post' { 0xA8C00000u } 'stp' { 0xA9000000u } 'ldp' { 0xA9400000u } }
     [uint32]($base -bor (([long]($Offset / 8) -band 0x7F) -shl 15) -bor ($Rt2 -shl 10) -bor ($Rn -shl 5) -bor $Rt)
@@ -5364,18 +5580,24 @@ function New-A64PairTransfer {
 function New-A64AddImmediate {
     # ADD Xd, Xn|SP, #imm12: 1 0 0 100010 0 imm12 Rn Rd. Register 31 is SP here.
     param([ValidateRange(0, 31)][int] $Rd, [ValidateRange(0, 31)][int] $Rn, [ValidateRange(0, 4095)][int] $Imm)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64AddImmediate($Rd, $Rn, $Imm) }
     [uint32](0x91000000u -bor ($Imm -shl 10) -bor ($Rn -shl 5) -bor $Rd)
 }
 
 function New-A64AddRegister {
     # ADD Xd, Xn, Xm: 1 0 0 01011 00 0 Rm 000000 Rn Rd
     param([ValidateRange(0, 30)][int] $Rd, [ValidateRange(0, 30)][int] $Rn, [ValidateRange(0, 30)][int] $Rm)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64AddRegister($Rd, $Rn, $Rm) }
     [uint32](0x8B000000u -bor ($Rm -shl 16) -bor ($Rn -shl 5) -bor $Rd)
 }
 
 function New-A64CompareImmediate {
     # CMP Wn, #imm12 is SUBS WZR, Wn, #imm12: 0 1 1 100010 0 imm12 Rn 11111
     param([ValidateRange(0, 30)][int] $Rn, [ValidateRange(0, 4095)][int] $Imm)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64CompareImmediate($Rn, $Imm) }
     [uint32](0x7100001Fu -bor ($Imm -shl 10) -bor ($Rn -shl 5))
 }
 
@@ -5384,6 +5606,8 @@ function New-A64LoadStore {
     # offset / 8; LDR W: 10 111 0 01 01, imm12 = offset / 4.
     param([ValidateSet('ldr64', 'ldr32', 'str64')][string] $Op, [ValidateRange(0, 30)][int] $Rt,
           [ValidateRange(0, 31)][int] $Rn, [int] $Offset)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64LoadStore($Op, $Rt, $Rn, $Offset) }
     $scale = if ($Op -eq 'ldr32') { 4 } else { 8 }
     if ($Offset % $scale -or $Offset -lt 0 -or $Offset / $scale -gt 4095) { throw "$Op offset $Offset is not a multiple of $scale in range." }
     $base = switch ($Op) { 'ldr64' { 0xF9400000u } 'ldr32' { 0xB9400000u } 'str64' { 0xF9000000u } }
@@ -5394,6 +5618,8 @@ function New-A64Branch {
     # B imm26; B.cond imm19 cond; CBZ/CBNZ sf 011010 op imm19 Rt. The distance
     # is in instructions and must fit the field exactly.
     param([ValidateSet('b', 'b.hs', 'cbz', 'cbnz')][string] $Op, [long] $Distance, [int] $Rt = 0, [bool] $Is64 = $false)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64Branch($Op, $Distance, $Rt, $Is64) }
     if ($Distance % 4) { throw "$Op distance $Distance is not a multiple of 4." }
     $words = [long]($Distance / 4)
     $bits = if ($Op -eq 'b') { 26 } else { 19 }
@@ -7044,7 +7270,10 @@ function Invoke-NativeStep {
         throw "The contract targets machine $expectedMachine; ELF.h declares EM_AARCH64 as $((Get-ElfConstants)['EM_AARCH64'])."
     }
 
-    $library = New-ElfPayloadLibrary -Soname $soname -SymbolName $symbol -Payload $storeBytes -PageSize $pageSize
+    $library = New-PscElfPayloadLibrary -Soname $soname -SymbolName $symbol -Payload $storeBytes -PageSize $pageSize
+    if ($null -eq $library) {
+        $library = New-ElfPayloadLibrary -Soname $soname -SymbolName $symbol -Payload $storeBytes -PageSize $pageSize
+    }
     $report = Test-ElfPayloadLibrary -Library $library -Payload $storeBytes
 
     $outputDirectory = Join-Path $OutputDirectory $script:Target.Abi
@@ -7915,20 +8144,51 @@ function Get-StartupScriptAssets {
     $script:StartupScriptAssets
 }
 
+function Get-PscFaculty {
+    # Lowers one of PSC's faculties once per build from the source -PscPath
+    # names, so setup.ps1 consumes PSC's implementation instead of carrying its
+    # own. PSC's API lists each faculty's declarations, so this file never
+    # repeats them. Returns $null without -PscPath; callers then keep their
+    # local path.
+    [OutputType([System.Reflection.Assembly])]
+    param([Parameter(Mandatory)][string] $Faculty)
+
+    if (-not $PscPath) { return $null }
+    if ($null -eq $script:PscFaculties) { $script:PscFaculties = @{} }
+    if ($script:PscFaculties.ContainsKey($Faculty)) { return $script:PscFaculties[$Faculty] }
+    if ($null -eq $script:PscDocument) {
+        $source = (Resolve-Path -LiteralPath $PscPath -ErrorAction Stop).ProviderPath
+        $script:PscApi = & $source -Mode Api -ErrorAction Stop
+        $script:PscDocument = $script:PscApi.OpenDocument($source)
+    }
+    $unit = @($script:PscApi.FacultyUnits | Where-Object { $_.Name -ceq $Faculty })
+    if ($unit.Count -ne 1) { throw "The supplied PSC source has no $Faculty faculty." }
+    $found = $script:PscDocument.Query('Declaration', $unit[0].Primary, '', 2)
+    if ($found.Count -ne 1) { throw "The supplied PSC source needs one $($unit[0].Primary) declaration." }
+    $assembly = $script:PscApi.LowerDeclarations($found[0].Target.Parent.Parent, [string[]]$unit[0].Declarations)
+    $script:PscFaculties[$Faculty] = $assembly
+    return $assembly
+}
+
+function Get-PscNativeEncoding {
+    # PSC's A64 encoder (PscNativeEncoding), or $null without -PscPath. The
+    # independent decoder Read-A64Instruction stays here as the oracle that
+    # checks every emitted word, whichever encoder produced it.
+    if ($null -ne $script:PscNativeEncodingType) { return $script:PscNativeEncodingType }
+    $assembly = Get-PscFaculty -Faculty 'NativeEncoding'
+    if ($null -eq $assembly) { return $null }
+    $script:PscNativeEncodingType = $assembly.GetType('PscNativeEncoding', $true)
+    return $script:PscNativeEncodingType
+}
+
 function New-PscApkArchive {
     [OutputType([byte[]])]
     param(
-        [Parameter(Mandatory)][string] $Path,
         [Parameter(Mandatory)][System.Collections.Generic.List[object]] $Entries
     )
 
-    $source = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
-    $api = & $source -Mode Api -ErrorAction Stop
-    $document = $api.OpenDocument($source)
-    $matches = $document.Query('Declaration', 'PscZipArchive', '', 2)
-    if ($matches.Count -ne 1) { throw 'The supplied PSC source needs one PscZipArchive declaration.' }
-    $scope = $matches[0].Target.Parent.Parent
-    $assembly = $api.LowerDeclarations($scope, [string[]]@('PscZipEntry', 'PscZipRecord', 'PscZipArchive'))
+    $assembly = Get-PscFaculty -Faculty 'ZipArchive'
+    if ($null -eq $assembly) { throw 'New-PscApkArchive needs -PscPath.' }
     $entryType = $assembly.GetType('PscZipEntry', $true)
     $archiveType = $assembly.GetType('PscZipArchive', $true)
     $payloads = [Array]::CreateInstance($entryType, $Entries.Count)
@@ -8038,7 +8298,7 @@ function Invoke-AssembleStep {
     }
 
     [byte[]]$apkBytes = if ($PscPath) {
-        New-PscApkArchive -Path $PscPath -Entries $entries
+        New-PscApkArchive -Entries $entries
     } else {
         New-ApkArchive -Entries $entries
     }
