@@ -699,6 +699,11 @@ $script:RepositoryLibBaseUrl = 'https://raw.githubusercontent.com/MansfieldPlumb
 $script:LibRootManifestPath = 'manifest.json'
 $script:LibRootManifestSha256 = 'FE9070A9DF882337CCABBF4939B2B4222BAF8103C7B2C8AA2EB6AB915BAD9261'
 $script:LibSourceManifest = $null
+# PSC faculties lowered from -PscPath, loaded on first use.
+$script:PscApi = $null
+$script:PscDocument = $null
+$script:PscFaculties = $null
+$script:PscNativeEncodingType = $null
 
 function Get-LibFileBytes {
     param(
@@ -4488,9 +4493,7 @@ function New-PscElfPayloadLibrary {
         [int] $PageSize = 16384
     )
 
-    $assembly = Get-PscFaculty -Anchor 'PscElfCodeLibrary' -Declarations @(
-        'PscElfLayout', 'PscElfStringTable', 'PscElfEncoding', 'PscElfExport', 'PscElfCodeLibrary',
-        'PscElfProgramRecord', 'PscElfSectionRecord', 'PscElfSymbolRecord', 'PscElfImageRecord', 'PscElfImageReader')
+    $assembly = Get-PscFaculty -Faculty 'ElfEncoding'
     if ($null -eq $assembly) { return $null }
     $elf = Get-ElfConstants
     $exportType = $assembly.GetType('PscElfExport', $true)
@@ -7974,28 +7977,28 @@ function Get-StartupScriptAssets {
 }
 
 function Get-PscFaculty {
-    # Lowers a set of PSC declarations once per build from the source -PscPath
+    # Lowers one of PSC's faculties once per build from the source -PscPath
     # names, so setup.ps1 consumes PSC's implementation instead of carrying its
-    # own. Returns $null without -PscPath; callers then keep their local path.
+    # own. PSC's API lists each faculty's declarations, so this file never
+    # repeats them. Returns $null without -PscPath; callers then keep their
+    # local path.
     [OutputType([System.Reflection.Assembly])]
-    param(
-        [Parameter(Mandatory)][string] $Anchor,
-        [Parameter(Mandatory)][string[]] $Declarations
-    )
+    param([Parameter(Mandatory)][string] $Faculty)
 
     if (-not $PscPath) { return $null }
     if ($null -eq $script:PscFaculties) { $script:PscFaculties = @{} }
-    $key = $Declarations -join ','
-    if ($script:PscFaculties.ContainsKey($key)) { return $script:PscFaculties[$key] }
+    if ($script:PscFaculties.ContainsKey($Faculty)) { return $script:PscFaculties[$Faculty] }
     if ($null -eq $script:PscDocument) {
         $source = (Resolve-Path -LiteralPath $PscPath -ErrorAction Stop).ProviderPath
         $script:PscApi = & $source -Mode Api -ErrorAction Stop
         $script:PscDocument = $script:PscApi.OpenDocument($source)
     }
-    $found = $script:PscDocument.Query('Declaration', $Anchor, '', 2)
-    if ($found.Count -ne 1) { throw "The supplied PSC source needs one $Anchor declaration." }
-    $assembly = $script:PscApi.LowerDeclarations($found[0].Target.Parent.Parent, $Declarations)
-    $script:PscFaculties[$key] = $assembly
+    $unit = @($script:PscApi.FacultyUnits | Where-Object { $_.Name -ceq $Faculty })
+    if ($unit.Count -ne 1) { throw "The supplied PSC source has no $Faculty faculty." }
+    $found = $script:PscDocument.Query('Declaration', $unit[0].Primary, '', 2)
+    if ($found.Count -ne 1) { throw "The supplied PSC source needs one $($unit[0].Primary) declaration." }
+    $assembly = $script:PscApi.LowerDeclarations($found[0].Target.Parent.Parent, [string[]]$unit[0].Declarations)
+    $script:PscFaculties[$Faculty] = $assembly
     return $assembly
 }
 
@@ -8004,7 +8007,7 @@ function Get-PscNativeEncoding {
     # independent decoder Read-A64Instruction stays here as the oracle that
     # checks every emitted word, whichever encoder produced it.
     if ($null -ne $script:PscNativeEncodingType) { return $script:PscNativeEncodingType }
-    $assembly = Get-PscFaculty -Anchor 'PscNativeEncoding' -Declarations @('PscNativeInstruction', 'PscNativeEncoding')
+    $assembly = Get-PscFaculty -Faculty 'NativeEncoding'
     if ($null -eq $assembly) { return $null }
     $script:PscNativeEncodingType = $assembly.GetType('PscNativeEncoding', $true)
     return $script:PscNativeEncodingType
@@ -8016,7 +8019,7 @@ function New-PscApkArchive {
         [Parameter(Mandatory)][System.Collections.Generic.List[object]] $Entries
     )
 
-    $assembly = Get-PscFaculty -Anchor 'PscZipArchive' -Declarations @('PscZipEntry', 'PscZipRecord', 'PscZipArchive')
+    $assembly = Get-PscFaculty -Faculty 'ZipArchive'
     if ($null -eq $assembly) { throw 'New-PscApkArchive needs -PscPath.' }
     $entryType = $assembly.GetType('PscZipEntry', $true)
     $archiveType = $assembly.GetType('PscZipArchive', $true)
