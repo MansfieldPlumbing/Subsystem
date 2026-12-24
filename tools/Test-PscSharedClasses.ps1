@@ -9,6 +9,8 @@ $modules = [ordered]@{
     Surface = 'modules/Shell.psm1'
     AndroidSurface = 'modules/Shell.psm1'
     Terminal = 'modules/Console.psm1'
+    Settings = 'modules/ShellProfiles.psm1'
+    SettingsReader = 'modules/ShellProfiles.psm1'
 }
 $api = & $PscPath -Mode Api
 $document = $api.OpenDocument($PscPath)
