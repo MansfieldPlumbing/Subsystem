@@ -491,6 +491,21 @@ function Set-ProfileChoice($State,$Key,$Value) {
     Save-ShellProfiles $State $default $next
 }
 
+# Who the scheme and syntax choices on the Settings page reach. Defaults reach every profile that has
+# no color choice of its own, so the line names any that keep their own.
+function Get-ProfileColorScope($State) {
+    if ($State.Edit -cne 'Defaults') { return 'Only this profile' }
+    $own=[Collections.Generic.List[string]]::new()
+    foreach ($id in $State.Entries.Keys) {
+        if (($State.Overrides.ContainsKey("$id|Schemes") -or $State.Overrides.ContainsKey("$id|Syntax")) -and !$own.Contains($id)) { $own.Add($id) }
+    }
+    if (!$own.Count) { return 'Every profile' }
+    $names=@($own | ForEach-Object { if ($_.StartsWith('pty/',[StringComparison]::Ordinal)) { $_.Substring(4) } else { $_ } })
+    if ($names.Count -eq 1) { return "Every profile but $($names[0]), which has its own" }
+    if ($names.Count -eq 2) { return "Every profile but $($names[0]) and $($names[1])" }
+    return "Every profile but $($names.Count) with their own colors"
+}
+
 function Save-ShellProfiles($State,[string]$Default,$Overrides) {
     $lines=@("Shell|Default|$Default") + @(foreach ($pair in $Overrides.GetEnumerator()) { "$($pair.Key)|$($pair.Value)" })
     $temp=$State.Path+'.'+[guid]::NewGuid().ToString('N')
@@ -550,4 +565,4 @@ function ConvertTo-ShellSettingArguments([PscSettingsContract]$Contract,$Values)
     }
     $arguments
 }
-Export-ModuleMember -Function Get-ShellProfiles,Get-ProfileChoice,Set-ProfileChoice,Get-ShellSettings,Get-ShellSettingValues,Set-ShellSettingValues,ConvertTo-ShellSettingArguments
+Export-ModuleMember -Function Get-ShellProfiles,Get-ProfileChoice,Set-ProfileChoice,Get-ProfileColorScope,Get-ShellSettings,Get-ShellSettingValues,Set-ShellSettingValues,ConvertTo-ShellSettingArguments

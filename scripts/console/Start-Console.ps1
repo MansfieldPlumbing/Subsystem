@@ -94,8 +94,16 @@ function global:Open-ConsoleTab([string]$Id) {
     }
     if ([IO.File]::Exists($path)) {
         try {
+            # A profile may declare its own settings, -Command among them, in a Settings function in Profile.ps1.
+            $startup=@{}
+            $contract=Get-ShellSettings $path "Profile $Id"
+            if ($contract) {
+                $values=Get-ShellSettingValues $global:Profiles $contract
+                if ($contract.Invocation($values) -cne 'Settings') { $startup.ProfileSettings=ConvertTo-ShellSettingArguments $contract $values }
+                if ($contract.Find('Command') -and $values['Command']) { $startup.StartupCommand=$values['Command'] }
+            }
             if ($marker) { [IO.File]::WriteAllText($marker,'') }
-            Start-ConsoleSubmission $tab.Session -ProfilePath $path -Width $tab.Model.GetCols()
+            Start-ConsoleSubmission $tab.Session -ProfilePath $path -Width $tab.Model.GetCols() @startup
             $tab.ProfileMarker=$marker
             $tab.Model.SetPrompt('Running profile> ')
             Start-LooperTimer -Name Command -Milliseconds 40
@@ -247,7 +255,8 @@ function global:Show-ShellSettings($Canvas, [float] $Left, [float] $Top, [float]
         $c2 = [string](Get-ProfileChoice $state $e1 Schemes)
         $c3 = [string](Get-ProfileChoice $state $e1 Syntax)
         $choiceLabels[0] = if ($d0.StartsWith('pty/', [StringComparison]::Ordinal)) { $d0.Substring(4) } else { $d0 }
-        $choiceLabels[1] = if ($e1.StartsWith('pty/', [StringComparison]::Ordinal)) { $e1.Substring(4) } else { $e1 }
+        $choiceLabels[1] = if ($e1 -ceq 'Defaults') { 'All profiles' } elseif ($e1.StartsWith('pty/', [StringComparison]::Ordinal)) { $e1.Substring(4) } else { $e1 }
+        foreach ($card in $p.Cards) { if ($card.Command -eq 31) { $card.Subtitle = Get-ProfileColorScope $state } }
         $choiceLabels[2] = $c2
         $choiceLabels[3] = $c3
         $schemeColors = [int[]]$state.Schemes[$c2]
@@ -268,6 +277,8 @@ function global:Show-ShellSettings($Canvas, [float] $Left, [float] $Top, [float]
                 $v.Choices[$op] = @{ Key = $key; Value = $val }
                 $disp = if ($val.StartsWith('pty/', [StringComparison]::Ordinal)) { $val.Substring(4) } else { $val }
                 if ($disp -ceq 'Inherit' -and $e1 -ceq 'Defaults') { $disp = 'Reset to built-in' }
+                elseif ($disp -ceq 'Inherit') { $disp = 'Same as all profiles' }
+                elseif ($disp -ceq 'Defaults' -and $scene.Expanded -eq 31) { $disp = 'All profiles' }
                 $optionLabels[$k] = $disp
             }
         }

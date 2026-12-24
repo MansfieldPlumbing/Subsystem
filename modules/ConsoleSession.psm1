@@ -311,13 +311,21 @@ function Invoke-ConsoleSessionCompletion {
 }
 
 function Start-ConsoleSubmission {
-    param($Session, [string] $Text, [string] $ProfilePath, [int] $Width)
+    param($Session, [string] $Text, [string] $ProfilePath, [int] $Width, [hashtable] $ProfileSettings, [string] $StartupCommand)
     if ($Session.Closing) { throw 'The console session is closed.' }
     if ($Session.Invocation) { throw 'A console command is already running.' }
     Initialize-ConsoleWorker $Session
     $pipeline = [powershell]::Create($Session.Runspace)
     try {
-        if ($ProfilePath) {
+        if ($ProfilePath -and ($ProfileSettings -or $StartupCommand)) {
+            # The profile, then its own Settings function with the saved values, then its -Command. The command is
+            # PowerShell source, parsed by PowerShell as typed, so its quoting and argument boundaries stay as written.
+            # All three run in the session's global scope and share one formatted output, like the profile alone.
+            # The script runs in global scope, so its own three variables are removed again when it ends.
+            [void]$pipeline.AddScript('param($ShellProfilePath,$ShellProfileValues,$ShellProfileCommand) try { . $ShellProfilePath; if ($ShellProfileValues) { Settings @ShellProfileValues }; if ($ShellProfileCommand) { . ([scriptblock]::Create($ShellProfileCommand)) } } finally { Remove-Variable ShellProfilePath,ShellProfileValues,ShellProfileCommand -ErrorAction Ignore }', $false).
+                AddArgument($ProfilePath).AddArgument($ProfileSettings).AddArgument($StartupCommand)
+        }
+        elseif ($ProfilePath) {
             [void]$pipeline.AddCommand($ProfilePath, $false)
         }
         else {
