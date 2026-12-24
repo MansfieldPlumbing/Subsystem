@@ -29,7 +29,7 @@
            Why = 'Wayland shows a surface when its first buffer is committed; there is no separate show call.' }
         @{ Name = 'Window.Size'; Area = 'Window'
            Windows = 'user32!GetClientRect'
-           Android = 'ndk:ANativeWindow_getWidth', 'ndk:ANativeWindow_getHeight'
+           Android = 'ndk:ANativeWindow_getWidth', 'ndk:ANativeWindow_getHeight', 'java:android.graphics.Canvas.getWidth', 'java:android.graphics.Canvas.getHeight'
            Wayland = 'xdg_toplevel.configure', 'xdg_surface.configure'
            Why = 'Size of the drawable area. Windows calls it the client rect; Wayland tells it in configure events.' }
         @{ Name = 'Window.Placement'; Area = 'Window'
