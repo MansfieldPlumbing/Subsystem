@@ -8325,9 +8325,26 @@ function Get-PscFaculty {
         if ($Optional) { return $null }
         throw "The supplied PSC source has no $Faculty faculty."
     }
-    $found = $script:PscDocument.Query('Declaration', $unit[0].Primary, '', 2)
+    # A class or enum, not a constructor of the same name.
+    $found = @($script:PscDocument.Query('Declaration', $unit[0].Primary, '', 8) | Where-Object {
+        $_.Target -is [System.Management.Automation.Language.TypeDefinitionAst] })
     if ($found.Count -ne 1) { throw "The supplied PSC source needs one $($unit[0].Primary) declaration." }
-    $assembly = $script:PscApi.LowerDeclarations($found[0].Target.Parent.Parent, [string[]]$unit[0].Declarations)
+    # PSC lowers only the declarations it is given, so a faculty brings the
+    # faculties it depends on, dependencies first.
+    $declarations = [System.Collections.Generic.List[string]]::new()
+    $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $visit = {
+        param($Name)
+        if (-not $visited.Add($Name)) { return }
+        $needed = @($script:PscApi.FacultyUnits | Where-Object { $_.Name -ceq $Name })
+        if ($needed.Count -ne 1) { throw "PSC's $Faculty faculty needs a $Name faculty it does not have." }
+        foreach ($dependency in @($needed[0].Dependencies)) { & $visit $dependency }
+        foreach ($declaration in $needed[0].Declarations) {
+            if (-not $declarations.Contains($declaration)) { $declarations.Add($declaration) }
+        }
+    }
+    & $visit $Faculty
+    $assembly = $script:PscApi.LowerDeclarations($found[0].Target.Parent.Parent, $declarations.ToArray())
     $script:PscFaculties[$Faculty] = $assembly
     return $assembly
 }
