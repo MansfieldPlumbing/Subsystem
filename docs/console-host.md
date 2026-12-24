@@ -246,6 +246,41 @@ keys that `Key` returned false for also arrive as `insert`. Ask for `paste`,
 `tools/Test-SurfaceRequests.ps1` checks this with stand-ins for Android. The
 Android calls themselves have not run on a phone yet.
 
+### A Surface as Android's text to speech service
+
+An arm64 build whose Surface has these static methods declares a text to speech
+service, which people pick in Android's settings and any app can then use:
+
+| Surface method | Meaning |
+| --- | --- |
+| `SpeechVoices()`, `SpeechVoice()`, `SpeechLocale(id)` | Voice ids, the one chosen in the app, and how one speaks, such as `en-US` |
+| `SpeechBegin(text,voice,rate,pitch)` | A request's number, or 0 while there is no generator. Rate and pitch are percentages |
+| `SpeechRead(id,bytes)` | 24 kHz mono PCM16: bytes written, 0 none yet, -1 the end, -2 failed or replaced |
+| `SpeechEnd(id)` | Nobody wants the rest |
+| `SpeechScript()`, `SpeechReady()`, `SpeechKeep()` | The script in the person's scripts folder that opens the generator, whether somebody has it, and whether the app itself wants it to stay |
+
+It needs a PSC with the AndroidSpeech faculties, which write the Java classes
+(`classes3.dex`) and call Android. Android binds the service while an app
+speaks, so there is no foreground service and no notification.
+
+- Start: the service's `start` runs in libpwsh-host.so and brings CoreCLR up by
+  the same `pwsh_runtime_start` as an activity. `NativeHost.StartSpeech` then
+  registers the native methods. Android's first questions need no PowerShell.
+- Requests: scripts/speech/SpeechService.ps1, compiled by PSC, because Android
+  asks on threads without a runspace.
+- Generator: scripts/speech/Start-Speech.ps1 in a runspace on a thread of its
+  own. It runs `SpeechScript()` with `-Until`, waits while the app's own tab has
+  the generator, and lets go ten minutes after the last use. A request waits up
+  to 30 seconds for a generator, then fails as not installed yet.
+- Voices: apps that name none get `chosen-in-the-app`, so a new choice in the app
+  holds at once. Only the language and country of `SpeechLocale` are offered.
+- Privacy: the text goes to the Surface only. It is never logged.
+
+`tools/Test-SpeechService.ps1 -PscPath ../PSC/PSC.ps1` runs all of it but the
+native start in a real Java runtime, with stand-ins for Android's classes.
+tools/Test-NativeRecreation.ps1 checks the emitted start. It has not run on a
+phone.
+
 ### Kokoroku speech demo
 
 scripts/graphics/Kokoroku.ps1 is a Surface that speaks. Build it like Cube, and
@@ -264,6 +299,7 @@ The generator is not in the app. It attaches from the same process through
 
 | Generator calls | Meaning |
 | --- | --- |
+| `Claim()`, `Release()` | Only one may open the generator. False when another has it |
 | `Attach(name)`, `Detach()` | Come and go. Without a generator the app says so and starts nothing |
 | `Describe(text)`, `SetVoices(ids,names)` | Versions for copied results, and the voices to offer. Nothing about voices is fixed in the app |
 | `Take(ms)` | Wait for the next request: Id, Text, Voice and Silent |
@@ -289,6 +325,12 @@ must have been built clean. It is a draft. It has run on a PC with
 the real front end and a stand-in for libcdsprpc.so, through 75 seconds of
 silence in one generator call, and gave back all shared memory. It has not run
 on a phone.
+
+Other apps can speak with it through Android (see above). The newest request
+wins, whoever asks. The screen says that another app is using the voice, not
+what it says. At normal speed and pitch the samples are the generator's own;
+otherwise speed joins the pieces that fit best and pitch resamples. The voices
+and the choice are kept in `files/kokoroku-voices.txt`.
 
 Text can be typed, pasted or opened from a .txt file, up to 1,048,576
 characters. KokorokuLive.ps1 cuts text of more than about 200 characters at
