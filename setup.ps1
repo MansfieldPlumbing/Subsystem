@@ -2283,6 +2283,39 @@ function Add-SettingsEntry {
     return $entry
 }
 
+function Get-JavaPeerContract {
+    <#
+        The owned Java peer's native methods, written once. The DEX declares
+        each one native with this prototype, the host registers its receiver
+        under the JNI descriptor of the same prototype, and Invoke-DexStep
+        reads the DEX back against this table. Result and Permission are also
+        the prototypes of the Java overrides that forward to the natives.
+    #>
+    $result = @{ Shorty = 'VIIL'; Return = 'V'; Parameters = @('I', 'I', 'Landroid/content/Intent;') }
+    $permission = @{ Shorty = 'VILL'; Return = 'V'; Parameters = @('I', '[Ljava/lang/String;', '[I') }
+    $natives = [ordered]@{ 'n_onActivityResult' = $result; 'n_onRequestPermissionsResult' = $permission }
+    if ($SettingsFirst) {
+        $natives['onClick'] = @{ Shorty = 'VL'; Return = 'V'; Parameters = @('Landroid/view/View;') }
+        if ($SurfacePath) {
+            $natives['run'] = @{ Shorty = 'V'; Return = 'V'; Parameters = @() }
+            $natives['onTouch'] = @{ Shorty = 'ZLL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'Landroid/view/MotionEvent;') }
+            $natives['onKey'] = @{ Shorty = 'ZLIL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'I', 'Landroid/view/KeyEvent;') }
+        }
+    }
+    [pscustomobject]@{ Result = $result; Permission = $permission; Natives = $natives }
+}
+
+function ConvertTo-JniDescriptor {
+    # A prototype as JNI writes it: (parameters)return, in type descriptors.
+    param([Parameter(Mandatory)] $Proto)
+    $assembly = Get-PscFaculty -Faculty 'Dex' -Optional
+    if ($null -ne $assembly) {
+        $type = $assembly.GetType('PscDexProto', $true)
+        if ($null -ne $type.GetMethod('Descriptor')) { return $type::Create($Proto.Shorty, $Proto.Return, [string[]]@($Proto.Parameters)).Descriptor() }
+    }
+    '(' + (@($Proto.Parameters) -join '') + ')' + $Proto.Return
+}
+
 function Add-NativePeerMethods {
     # Owned JNI registration, using the admitted jni.h function table. No
     # Mono.Android, Java.Interop, type maps or generated registration strings.
@@ -2296,6 +2329,7 @@ function Add-NativePeerMethods {
     )
     $publicStatic = [Reflection.MethodAttributes]'Public,Static,HideBySig'
     $privateStatic = [Reflection.MethodAttributes]'Private,Static,HideBySig'
+    $contract = Get-JavaPeerContract
     $jniType = $Module.DefineType(($TypePrefix + '.JavaPeers'),
         [Reflection.TypeAttributes]'NotPublic,Abstract,Sealed,BeforeFieldInit')
     $readPointer = [Runtime.InteropServices.Marshal].GetMethod('ReadIntPtr', [type[]]@([IntPtr], [int]))
@@ -2330,9 +2364,9 @@ function Add-NativePeerMethods {
     $il.Emit([Reflection.Emit.OpCodes]::Ret)
 
     $callbacks = @(
-        @{ Name = 'OnActivityResult'; JavaName = 'n_onActivityResult'; Descriptor = '(IILandroid/content/Intent;)V'
+        @{ Name = 'OnActivityResult'; JavaName = 'n_onActivityResult'; Descriptor = (ConvertTo-JniDescriptor $contract.Natives['n_onActivityResult'])
            Delegate = [Action[int,int,IntPtr]]; Parameters = [type[]]@([int], [int], [IntPtr]) },
-        @{ Name = 'OnRequestPermissionsResult'; JavaName = 'n_onRequestPermissionsResult'; Descriptor = '(I[Ljava/lang/String;[I)V'
+        @{ Name = 'OnRequestPermissionsResult'; JavaName = 'n_onRequestPermissionsResult'; Descriptor = (ConvertTo-JniDescriptor $contract.Natives['n_onRequestPermissionsResult'])
            Delegate = [Action[int,IntPtr,IntPtr]]; Parameters = [type[]]@([int], [IntPtr], [IntPtr]) }
     )
     foreach ($callback in $callbacks) {
@@ -2378,12 +2412,12 @@ function Add-NativePeerMethods {
         $il.Emit([Reflection.Emit.OpCodes]::Ldarg_2)
         $il.Emit([Reflection.Emit.OpCodes]::Call,$Panel.GetMethod('Click'))
         $il.Emit([Reflection.Emit.OpCodes]::Ret)
-        $callbacks += @{ JavaName='onClick'; Descriptor='(Landroid/view/View;)V'; Receiver=$receiver }
+        $callbacks += @{ JavaName='onClick'; Descriptor=(ConvertTo-JniDescriptor $contract.Natives['onClick']); Receiver=$receiver }
         if ($SurfacePath) {
             foreach ($spec in @(
-                @{ Name='run'; Handler='Tick'; Descriptor='()V' },
-                @{ Name='onTouch'; Handler='Touch'; Descriptor='(Landroid/view/View;Landroid/view/MotionEvent;)Z' },
-                @{ Name='onKey'; Handler='KeyEvent'; Descriptor='(Landroid/view/View;ILandroid/view/KeyEvent;)Z' }
+                @{ Name='run'; Handler='Tick'; Descriptor=(ConvertTo-JniDescriptor $contract.Natives['run']) },
+                @{ Name='onTouch'; Handler='Touch'; Descriptor=(ConvertTo-JniDescriptor $contract.Natives['onTouch']) },
+                @{ Name='onKey'; Handler='KeyEvent'; Descriptor=(ConvertTo-JniDescriptor $contract.Natives['onKey']) }
             )) {
                 $target = $Panel.GetMethod($spec.Handler)
                 $types = [type[]]$target.GetParameters().ParameterType
@@ -2399,6 +2433,10 @@ function Add-NativePeerMethods {
                 $callbacks += @{ JavaName=$spec.Name; Descriptor=$spec.Descriptor; Receiver=$receiver }
             }
         }
+    }
+    # Every native the DEX declares gets a receiver, and no other name is registered.
+    if ((@($callbacks | ForEach-Object { $_.JavaName }) -join ',') -cne (@($contract.Natives.Keys) -join ',')) {
+        throw "The host registers $(@($callbacks | ForEach-Object { $_.JavaName }) -join ', ') but the Java peer declares $(@($contract.Natives.Keys) -join ', ')."
     }
     $bind = $jniType.DefineMethod('Bind', $publicStatic, [void], [type[]]@([IntPtr]))
     $il = $bind.GetILGenerator()
@@ -7404,8 +7442,9 @@ function New-JavaPeerDex {
     }
     $baseDescriptor = 'Landroid/app/NativeActivity;'
     $voidProto = @{ Shorty = 'V'; Return = 'V'; Parameters = @() }
-    $resultProto = @{ Shorty = 'VIIL'; Return = 'V'; Parameters = @('I', 'I', 'Landroid/content/Intent;') }
-    $permissionProto = @{ Shorty = 'VILL'; Return = 'V'; Parameters = @('I', '[Ljava/lang/String;', '[I') }
+    $contract = Get-JavaPeerContract
+    $resultProto = $contract.Result
+    $permissionProto = $contract.Permission
     $loadProto = @{ Shorty = 'VL'; Return = 'V'; Parameters = @('Ljava/lang/String;') }
     $methods = @(
         @{ Class = $baseDescriptor; Name = '<init>'; Proto = $voidProto },
@@ -7423,13 +7462,13 @@ function New-JavaPeerDex {
     $protos = @($voidProto, $resultProto, $permissionProto, $loadProto)
     if ($SettingsFirst) {
         $interfaces = @('Landroid/view/View$OnClickListener;')
-        $click = @{ Shorty = 'VL'; Return = 'V'; Parameters = @('Landroid/view/View;') }
+        $click = $contract.Natives['onClick']
         $protos += $click
         $methods += @{ Class = $ClassDescriptor; Name = 'onClick'; Proto = $click }
         if ($SurfacePath) {
             $interfaces += 'Landroid/view/View$OnKeyListener;', 'Landroid/view/View$OnTouchListener;', 'Ljava/lang/Runnable;'
-            $touch = @{ Shorty = 'ZLL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'Landroid/view/MotionEvent;') }
-            $key = @{ Shorty = 'ZLIL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'I', 'Landroid/view/KeyEvent;') }
+            $touch = $contract.Natives['onTouch']
+            $key = $contract.Natives['onKey']
             $protos += $touch,$key
             $methods += @{ Class = $ClassDescriptor; Name = 'run'; Proto = $voidProto },
                 @{ Class = $ClassDescriptor; Name = 'onTouch'; Proto = $touch },
@@ -7885,10 +7924,14 @@ function Test-JavaPeerDex {
             $flags = & $readUleb ([ref]$cursor)
             $codeOffset = & $readUleb ([ref]$cursor)
             $methodName = $strings[[int][BitConverter]::ToUInt32($Dex, $methodOffset + 8 * $methodIndex + 4)]
+            $protoAt = [int][BitConverter]::ToUInt32($Dex, 76) + 12 * [BitConverter]::ToUInt16($Dex, $methodOffset + 8 * $methodIndex + 2)
+            $listAt = [int][BitConverter]::ToUInt32($Dex, $protoAt + 8)
+            $parameterTypes = if ($listAt -eq 0) { @() } else { @(for ($p = 0; $p -lt [BitConverter]::ToUInt32($Dex, $listAt); $p++) { $types[[BitConverter]::ToUInt16($Dex, $listAt + 4 + 2 * $p)] }) }
+            $descriptorText = '(' + ($parameterTypes -join '') + ')' + $types[[int][BitConverter]::ToUInt32($Dex, $protoAt + 4)]
             $native = ($flags -band 0x100) -ne 0
             if ($native -ne ($codeOffset -eq 0)) { throw "Invalid native/code pairing for $methodName." }
             if ($codeOffset -ne 0 -and ($codeOffset % 4) -ne 0) { throw 'Misaligned DEX code item.' }
-            $readMethods[$methodName] = [pscustomobject]@{ Flags = $flags; CodeOffset = $codeOffset }
+            $readMethods[$methodName] = [pscustomobject]@{ Flags = $flags; CodeOffset = $codeOffset; Descriptor = $descriptorText }
         }
     }
     foreach ($name in @('<init>', '<clinit>', 'onActivityResult', 'n_onActivityResult', 'onRequestPermissionsResult', 'n_onRequestPermissionsResult')) {
@@ -7910,6 +7953,13 @@ function Invoke-DexStep {
     $plan = New-JavaPeerDex -ClassDescriptor $descriptor
     $bytes = [byte[]](ConvertTo-DexImage -Plan $plan)
     $report = Test-JavaPeerDex -Dex $bytes -ExpectedDescriptor $descriptor
+    # The natives read back from the DEX are the contract the host registers.
+    $contract = Get-JavaPeerContract
+    $declared = @($report.Methods.Keys | Where-Object { $report.Methods[$_].Flags -band 0x100 } | ForEach-Object { $_ + $report.Methods[$_].Descriptor })
+    $expected = @($contract.Natives.Keys | ForEach-Object { $_ + (ConvertTo-JniDescriptor $contract.Natives[$_]) })
+    if ((@($declared | Sort-Object) -join ' ') -cne (@($expected | Sort-Object) -join ' ')) {
+        throw "The Java peer declares natives $($declared -join ' ') but the host registers $($expected -join ' ')."
+    }
     $damaged = [byte[]]$bytes.Clone()
     $damaged[120] = $damaged[120] -bxor 1
     $rejected = $false

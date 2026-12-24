@@ -28,7 +28,7 @@ $errors = $null
 $setupAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'setup.ps1'), [ref]$null, [ref]$errors)
 if ($errors.Count) { throw 'setup.ps1 does not parse.' }
 foreach ($name in 'Get-PscFaculty', 'New-ResStringPool', 'ConvertTo-BinaryAxml', 'New-BinaryAxmlManifest',
-    'New-JavaPeerDex', 'ConvertTo-DexImage', 'ConvertTo-PscDexImage', 'Write-Uleb128', 'Get-Adler32', 'Write-ByteSpan', 'Test-JavaPeerDex') {
+    'Get-JavaPeerContract', 'ConvertTo-JniDescriptor', 'New-JavaPeerDex', 'ConvertTo-DexImage', 'ConvertTo-PscDexImage', 'Write-Uleb128', 'Get-Adler32', 'Write-ByteSpan', 'Test-JavaPeerDex') {
     $definition = @($setupAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $false))
     if ($definition.Count -ne 1) { throw "setup.ps1 defines $name $($definition.Count) times; exactly one is required." }
     . ([scriptblock]::Create($definition[0].Extent.Text))
@@ -58,6 +58,10 @@ foreach ($variant in 'plain', 'SettingsFirst', 'SettingsFirst+Surface') {
         $pair = Invoke-Both { ConvertTo-DexImage -Plan (New-JavaPeerDex -ClassDescriptor $descriptor) }
         if ([Convert]::ToHexString($pair[0]) -cne [Convert]::ToHexString($pair[1])) { throw 'PSC and setup.ps1 wrote different DEX images.' }
         $report = Test-JavaPeerDex -Dex $pair[1] -ExpectedDescriptor $descriptor
+        $contract = Get-JavaPeerContract
+        $declared = @($report.Methods.Keys | Where-Object { $report.Methods[$_].Flags -band 0x100 } | ForEach-Object { $_ + $report.Methods[$_].Descriptor } | Sort-Object)
+        $expected = @($contract.Natives.Keys | ForEach-Object { $_ + (ConvertTo-JniDescriptor $contract.Natives[$_]) } | Sort-Object)
+        if (($declared -join ' ') -cne ($expected -join ' ')) { throw "Natives $($declared -join ' ') do not match the contract $($expected -join ' ')." }
         Write-Host ('[PASS] Java peer, {0}: {1} identical bytes, {2} methods read back' -f $variant, $pair[1].Length, $report.Methods.Count)
     } catch { $failures++; Write-Host "[FAIL] Java peer, ${variant}: $($_.Exception.Message)" }
 }
