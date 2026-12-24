@@ -4539,6 +4539,8 @@ function New-PscElfCodeLibrary {
     if ($isa.Id -notin 'A64', 'X64') { return $null }
     $assembly = Get-PscFaculty -Faculty 'ElfEncoding'
     if ($null -eq $assembly) { return $null }
+    # A PSC from before PscElfCodeLibrary.Link keeps the local writer.
+    if ($null -eq $assembly.GetType('PscElfPointerSlot', $false)) { return $null }
     $exportType = $assembly.GetType('PscElfExport', $true)
     $importType = $assembly.GetType('PscElfImport', $true)
     $fixupType = $assembly.GetType('PscElfFixup', $true)
