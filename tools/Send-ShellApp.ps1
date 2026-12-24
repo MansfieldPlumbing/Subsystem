@@ -1,7 +1,7 @@
 #requires -Version 7.7
 <#
 .SYNOPSIS
-Copy a script into a debuggable workspace without launching it or changing the profile.
+Copy a script into a debuggable app's private storage without launching it or changing the profile.
 #>
 [CmdletBinding()]
 param(
@@ -15,7 +15,7 @@ $ErrorActionPreference='Stop'
 $device=if ($Serial) { @('-s',$Serial) }
 function Invoke-PrivateCommand([string]$Command) {
     $result=& $Adb @device shell run-as $Package sh -c "'$Command'"
-    if ($LASTEXITCODE) { throw "Private workspace unavailable or command refused ($LASTEXITCODE). $result" }
+    if ($LASTEXITCODE) { throw "Private app storage unavailable or command refused ($LASTEXITCODE). $result" }
     $result
 }
 $folder='files/scripts/Apps'

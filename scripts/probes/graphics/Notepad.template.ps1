@@ -7,7 +7,7 @@ $tabType=$image.GetType('PowerPadTab',$true)
 $syntaxType=$image.GetType('PowerPadSyntaxColors',$true)
 $folder=[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,'Notes'))
 $apps=[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,'Apps'))
-if ($folder.LinkTarget -or $apps.LinkTarget) { throw 'Linked workspace folder' }
+if ($folder.LinkTarget -or $apps.LinkTarget) { throw 'Linked app folder' }
 $s=@{
     Apps=$apps;IsScript=$false;OpenScript=$false;SaveScript=$false
     Type=$type; Lexer=$lexer; SyntaxType=$syntaxType; Doc=$type::new(''); Folder=$folder; Tab=$tabType::new()
@@ -20,6 +20,31 @@ $s=@{
     }
     Menu='';Name='';Zoom=100;Numbers=$true;Status=$true;Syntax=$true;First=0;Left=0;Pos=0;Anchor=0
     Reveal=$true;Message='';Animating=$false;Cache=@{};Page=0;Draft='';FindQuery=''
+}
+# Notepad's settings contract. The shell reads it from this script without running it, and calls it with the
+# saved values when they change.
+function Settings {
+    <#
+    .SYNOPSIS
+    Notepad
+    .DESCRIPTION
+    Plain text and scripts in a tab.
+    .PARAMETER Zoom
+    Text size, in percent.
+    .PARAMETER LineNumbers
+    Number each line in the margin.
+    .PARAMETER StatusBar
+    Show the line, column and zoom under the text.
+    .PARAMETER PowerShellColors
+    Color PowerShell scripts by token.
+    #>
+    param(
+        [ComponentModel.Category('View')][ValidateRange(60, 220)][int] $Zoom = 100,
+        [ComponentModel.Category('View')][bool] $LineNumbers = $true,
+        [ComponentModel.Category('View')][bool] $StatusBar = $true,
+        [ComponentModel.Category('View')][bool] $PowerShellColors = $true
+    )
+    $s.Zoom=$Zoom;$s.Numbers=$LineNumbers;$s.Status=$StatusBar;$s.Syntax=$PowerShellColors;$s.Reveal=$true
 }
 $s.Doc.Title='Untitled'
 $s.Tab.Document=$s.Doc
@@ -375,4 +400,4 @@ $s.Input={
     }
     catch { $s.Message=$_.Exception.GetBaseException().Message;return $true }
 }
-@{State=$s;Draw=$s.Draw;Input=$s.Input;Caption={param($state) $state.Tab.Caption()}}
+@{State=$s;Draw=$s.Draw;Input=$s.Input;Caption={param($state) $state.Tab.Caption()};Settings=${function:Settings}.GetNewClosure()}

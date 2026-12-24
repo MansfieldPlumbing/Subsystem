@@ -10,7 +10,7 @@ function Register-WindowDrawHandler($Draw) { $script:drawHandler=$Draw }
 function Register-LooperTimer($Name,$OnElapsed) { $global:actions[$Name]=$OnElapsed }
 function global:Start-LooperTimer($Name,$Milliseconds) { if ($Name) { [void]$global:timers.Add($Name) } }
 function global:Stop-LooperTimer($Name) { if ($Name) { [void]$global:timers.Remove($Name) } }
-foreach ($name in 'Request-WindowDraw','Hide-WorkspaceKeyboard','Add-CanvasText','Add-CanvasCircle','Restore-CanvasState','Add-CanvasRect','Move-CanvasOrigin','Remove-CanvasPixels','Write-AndroidLog','Show-AppMenu','Show-WorkspaceSettings','Start-ConsoleTab') {
+foreach ($name in 'Request-WindowDraw','Hide-ShellKeyboard','Add-CanvasText','Add-CanvasCircle','Restore-CanvasState','Add-CanvasRect','Move-CanvasOrigin','Remove-CanvasPixels','Write-AndroidLog','Show-AppMenu','Show-WorkspaceSettings','Start-ConsoleTab') {
     Set-Item "function:global:$name" ([scriptblock]::Create(''))
 }
 function global:Add-CanvasRoundRect { $global:strip++ }
@@ -31,10 +31,10 @@ function global:New-AudioOutput {
     $output
 }
 $global:Profiles=@{Schemes=@{x=@(0,0x0c0c0c)};Syntax=@{x=0}}
-$global:G=@{}; $global:ConsoleTabs=New-ConsoleTabs; $tabs=$global:ConsoleTabs
+$global:G=@{}; $global:ShellTabs=New-ShellTabs; $tabs=$global:ShellTabs
 foreach ($statement in $ast.EndBlock.Statements) {
     $text=$statement.Extent.Text
-    if (($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-WorkspaceTabs','global:Start-SurfaceScript','global:Invoke-AppMenuInput') -or
+    if (($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-ShellTabs','global:Start-SurfaceScript','global:Invoke-AppMenuInput') -or
         $text.StartsWith('Register-InputHandler ') -or $text.StartsWith('Register-ActivityPauseHandler ') -or $text.StartsWith('Register-WindowDrawHandler ') -or $text.StartsWith('Register-LooperTimer -Name SurfaceSound ')) { . ([scriptblock]::Create($text)) }
 }
 function Assert-That([bool] $Condition,[string] $Message) { if (!$Condition) { throw $Message } }
@@ -88,7 +88,7 @@ try {
     $count=$tabs.Items.Count; $global:wants.Enqueue("run`nWait-Here"); $global:wants.Enqueue("run`nWait-Here"); & $drawHandler 1
     Assert-That ($tabs.Active -eq $app -and $tabs.Items.Count -eq $count+1 -and !$global:answers.Contains('failed')) 'The script did not start once behind the app'
     foreach ($name in 'Missing','../Wait-Here') { $global:answers.Clear(); $global:wants.Enqueue("run`n$name"); & $drawHandler 1; Assert-That ($global:answers.Contains('failed')) "$name was run" }
-    Show-WorkspaceTabs; Assert-That ($tabs.Active -eq $shell) 'The workspace opened on the script'
+    Show-ShellTabs; Assert-That ($tabs.Active -eq $shell) 'The workspace opened on the script'
 }
 finally { foreach ($tab in $tabs.Items) { if ($tab.Script) { $tab.Close() } }; $env:PWSH_USER_SCRIPTS=$before; $folder.Delete($true) }
 'PASS Settings and the workspace open without stopping the sound, and both lead back to the same app'

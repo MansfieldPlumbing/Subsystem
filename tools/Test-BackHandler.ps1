@@ -20,7 +20,7 @@ $script:Target=$script:Targets.arm64
 $script:JniFunctionTable=Get-JniFunctionTable
 $folder=[IO.Directory]::CreateTempSubdirectory('back-handler-')
 $script:ApprovedWriteRoots=[Collections.Generic.List[string]]::new(); $script:ApprovedWriteRoots.Add($folder.FullName); $script:WrittenFiles=[Collections.Generic.List[object]]::new()
-$SurfacePath=''; $SettingsFirst=$false; Invoke-DexStep
+$PscPath=''; $SurfacePath=''; $SettingsFirst=$false; Invoke-DexStep
 $SettingsFirst=$true; Invoke-DexStep
 $SurfacePath='app'; Invoke-DexStep
 Test-NativePeerMethods -CheckDirectory $folder.FullName

@@ -2,7 +2,7 @@
 set -eu
 : "${OUT:?Source the job env first}"
 case "$1" in M0|M1|M2|M3) stage=$1 ;; *) exit 2 ;; esac
-tests=(ConsoleTerminal ConsoleTabs ConsoleInput WorkspaceProfiles)
+tests=(ConsoleTerminal ShellTabs ConsoleInput ShellProfiles)
 if [[ "${OUT##*/}" == rotation ]]; then tests+=(NativeRecreation); fi
 if [[ "$stage" != M0 ]]; then
   case "${OUT##*/}" in rotation) tests+=(RotationContract) ;; settings) tests+=(SettingsNavigation) ;; colors) tests+=(ConsoleSchemeIsolation) ;; graphics) tests+=(GraphicsCapabilities) ;; cube) tests+=(PixelViewport) ;; *) exit 2 ;; esac

@@ -64,7 +64,7 @@ param(
 
     [string] $OutputDirectory = '',
 
-    # Explicit PSC source for the ConsoleHost workspace and APK archive.
+    # Explicit PSC source for the ConsoleHost shell and APK archive.
     [string] $PscPath = '',
     [switch] $SettingsFirst,
     [string] $SurfacePath = '',
@@ -250,7 +250,7 @@ OPTIONS
                             such as libcdsprpc.so for the Hexagon DSP.
   -DiagnosticPackageName <package>  Distinct local debug package with an explicit diagnostic signing identity.
   -SettingsFirst            ARM64 PSC ConsoleHost only. Open Settings before loading SMA.
-  -PscPath <path>           Compile the ConsoleHost workspace with PSC and
+  -PscPath <path>           Compile the ConsoleHost shell with PSC and
                             use the same compiler for APK assembly.
   -NativeExecutable <path> Package static ARM64 ELFs for ConsoleHost.
   -NativeExecutableSha256  One SHA-256 per input, in matching order.
@@ -706,6 +706,12 @@ $script:RepositoryLibBaseUrl = 'https://raw.githubusercontent.com/MansfieldPlumb
 $script:LibRootManifestPath = 'manifest.json'
 $script:LibRootManifestSha256 = 'FE9070A9DF882337CCABBF4939B2B4222BAF8103C7B2C8AA2EB6AB915BAD9261'
 $script:LibSourceManifest = $null
+# PSC faculties lowered from -PscPath, loaded on first use.
+$script:PscApi = $null
+$script:PscDocument = $null
+$script:PscFaculties = $null
+$script:PscSharedDrift = $null
+$script:PscNativeEncodingType = $null
 
 function Get-LibFileBytes {
     param(
@@ -2224,7 +2230,7 @@ function Add-SettingsEntry {
     }
     if ($SurfaceType) {
         # Direct CLI bindings to the PSC app. Only the presenter knows
-        # Android. The app has no dependency on the workspace assembly.
+        # Android. The app has no dependency on the shell assembly.
         $field = $Panel.GetField('App')
         $sessionType = $field.FieldType
         $session = $il.DeclareLocal($sessionType)
@@ -2285,6 +2291,43 @@ function Add-SettingsEntry {
     return $entry
 }
 
+function Get-JavaPeerContract {
+    <#
+        The owned Java peer's native methods, written once. The DEX declares
+        each one native with this prototype, the host registers its receiver
+        under the JNI descriptor of the same prototype, and Invoke-DexStep
+        reads the DEX back against this table. Result and Permission are also
+        the prototypes of the Java overrides that forward to the natives.
+        -Panel is false only for the self-test, which has no Settings page to
+        receive its natives.
+    #>
+    param([bool] $Panel = $SettingsFirst)
+    $result = @{ Shorty = 'VIIL'; Return = 'V'; Parameters = @('I', 'I', 'Landroid/content/Intent;') }
+    $permission = @{ Shorty = 'VILL'; Return = 'V'; Parameters = @('I', '[Ljava/lang/String;', '[I') }
+    $invoke = @{ Shorty = 'LLLL'; Return = 'Ljava/lang/Object;'; Parameters = @('Ljava/lang/Object;', 'Ljava/lang/reflect/Method;', '[Ljava/lang/Object;') }
+    $natives = [ordered]@{ 'n_onActivityResult' = $result; 'n_onRequestPermissionsResult' = $permission; 'invoke' = $invoke }
+    if ($Panel) {
+        $natives['onClick'] = @{ Shorty = 'VL'; Return = 'V'; Parameters = @('Landroid/view/View;') }
+        if ($SurfacePath) {
+            $natives['run'] = @{ Shorty = 'V'; Return = 'V'; Parameters = @() }
+            $natives['onTouch'] = @{ Shorty = 'ZLL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'Landroid/view/MotionEvent;') }
+            $natives['onKey'] = @{ Shorty = 'ZLIL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'I', 'Landroid/view/KeyEvent;') }
+        }
+    }
+    [pscustomobject]@{ Result = $result; Permission = $permission; Natives = $natives }
+}
+
+function ConvertTo-JniDescriptor {
+    # A prototype as JNI writes it: (parameters)return, in type descriptors.
+    param([Parameter(Mandatory)] $Proto)
+    $assembly = Get-PscFaculty -Faculty 'Dex' -Optional
+    if ($null -ne $assembly) {
+        $type = $assembly.GetType('PscDexProto', $true)
+        if ($null -ne $type.GetMethod('Descriptor')) { return $type::Create($Proto.Shorty, $Proto.Return, [string[]]@($Proto.Parameters)).Descriptor() }
+    }
+    '(' + (@($Proto.Parameters) -join '') + ')' + $Proto.Return
+}
+
 function Add-NativePeerMethods {
     # Owned JNI registration, using the admitted jni.h function table. No
     # Mono.Android, Java.Interop, type maps or generated registration strings.
@@ -2298,6 +2341,7 @@ function Add-NativePeerMethods {
     )
     $publicStatic = [Reflection.MethodAttributes]'Public,Static,HideBySig'
     $privateStatic = [Reflection.MethodAttributes]'Private,Static,HideBySig'
+    $contract = Get-JavaPeerContract -Panel ($null -ne $Panel)
     $jniType = $Module.DefineType(($TypePrefix + '.JavaPeers'),
         [Reflection.TypeAttributes]'NotPublic,Abstract,Sealed,BeforeFieldInit')
     $readPointer = [Runtime.InteropServices.Marshal].GetMethod('ReadIntPtr', [type[]]@([IntPtr], [int]))
@@ -2332,12 +2376,12 @@ function Add-NativePeerMethods {
     $il.Emit([Reflection.Emit.OpCodes]::Ret)
 
     $callbacks = @(
-        @{ Name = 'OnActivityResult'; JavaName = 'n_onActivityResult'; Descriptor = '(IILandroid/content/Intent;)V'
+        @{ Name = 'OnActivityResult'; JavaName = 'n_onActivityResult'; Descriptor = (ConvertTo-JniDescriptor $contract.Natives['n_onActivityResult'])
            Delegate = [Action[int,int,IntPtr]]; Parameters = [type[]]@([int], [int], [IntPtr]) },
-        @{ Name = 'OnRequestPermissionsResult'; JavaName = 'n_onRequestPermissionsResult'; Descriptor = '(I[Ljava/lang/String;[I)V'
+        @{ Name = 'OnRequestPermissionsResult'; JavaName = 'n_onRequestPermissionsResult'; Descriptor = (ConvertTo-JniDescriptor $contract.Natives['n_onRequestPermissionsResult'])
            Delegate = [Action[int,IntPtr,IntPtr]]; Parameters = [type[]]@([int], [IntPtr], [IntPtr]) },
         # java.lang.reflect.InvocationHandler: lets PowerShell implement any Java interface.
-        @{ Name = 'OnInvoke'; JavaName = 'invoke'; Descriptor = '(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;'
+        @{ Name = 'OnInvoke'; JavaName = 'invoke'; Descriptor = (ConvertTo-JniDescriptor $contract.Natives['invoke'])
            Delegate = [Func[IntPtr,IntPtr,IntPtr,IntPtr]]; Parameters = [type[]]@([IntPtr], [IntPtr], [IntPtr]); Return = [IntPtr] }
     )
     foreach ($callback in $callbacks) {
@@ -2385,12 +2429,12 @@ function Add-NativePeerMethods {
         $il.Emit([Reflection.Emit.OpCodes]::Ldarg_2)
         $il.Emit([Reflection.Emit.OpCodes]::Call,$Panel.GetMethod('Click'))
         $il.Emit([Reflection.Emit.OpCodes]::Ret)
-        $callbacks += @{ JavaName='onClick'; Descriptor='(Landroid/view/View;)V'; Receiver=$receiver }
+        $callbacks += @{ JavaName='onClick'; Descriptor=(ConvertTo-JniDescriptor $contract.Natives['onClick']); Receiver=$receiver }
         if ($SurfacePath) {
             foreach ($spec in @(
-                @{ Name='run'; Handler='Tick'; Descriptor='()V' },
-                @{ Name='onTouch'; Handler='Touch'; Descriptor='(Landroid/view/View;Landroid/view/MotionEvent;)Z' },
-                @{ Name='onKey'; Handler='KeyEvent'; Descriptor='(Landroid/view/View;ILandroid/view/KeyEvent;)Z' }
+                @{ Name='run'; Handler='Tick'; Descriptor=(ConvertTo-JniDescriptor $contract.Natives['run']) },
+                @{ Name='onTouch'; Handler='Touch'; Descriptor=(ConvertTo-JniDescriptor $contract.Natives['onTouch']) },
+                @{ Name='onKey'; Handler='KeyEvent'; Descriptor=(ConvertTo-JniDescriptor $contract.Natives['onKey']) }
             )) {
                 $target = $Panel.GetMethod($spec.Handler)
                 $types = [type[]]$target.GetParameters().ParameterType
@@ -2406,6 +2450,10 @@ function Add-NativePeerMethods {
                 $callbacks += @{ JavaName=$spec.Name; Descriptor=$spec.Descriptor; Receiver=$receiver }
             }
         }
+    }
+    # Every native the DEX declares gets a receiver, and no other name is registered.
+    if ((@($callbacks | ForEach-Object { $_.JavaName }) -join ',') -cne (@($contract.Natives.Keys) -join ',')) {
+        throw "The host registers $(@($callbacks | ForEach-Object { $_.JavaName }) -join ', ') but the Java peer declares $(@($contract.Natives.Keys) -join ', ')."
     }
     $bind = $jniType.DefineMethod('Bind', $publicStatic, [void], [type[]]@([IntPtr]))
     $il = $bind.GetILGenerator()
@@ -2897,11 +2945,53 @@ function New-PscAndroidInteropImage {
     return ,$image.Bytes
 }
 
-function New-PscModuleImage {
-    param([string] $Compiler, [string] $Directory, [string] $Name, [string] $Source, [string[]] $Classes)
+function Get-PscSharedModuleSource {
+    # A module's parse with each class that one of PSC's faculties also
+    # declares taken from PSC, so PSC is the one source for what both carry.
+    # The module keeps its own copy for builds without PSC. Copies that differ
+    # are named in $script:PscSharedDrift, never silently dropped.
+    param([string] $Compiler, [string] $Source, [string[]] $Faculties)
     $errors = $null
     $scope = [Management.Automation.Language.Parser]::ParseFile($Source,[ref]$null,[ref]$errors)
     if ($errors) { throw $errors[0] }
+    if (-not $Compiler) { return $scope }
+    if ($null -eq $script:PscDocument) {
+        $script:PscApi = & $Compiler -Mode Api -ErrorAction Stop
+        $script:PscDocument = $script:PscApi.OpenDocument($Compiler)
+    }
+    if ($null -eq $script:PscSharedDrift) { $script:PscSharedDrift = [Collections.Generic.List[string]]::new() }
+    $local = @{}
+    foreach ($statement in $scope.EndBlock.Statements) {
+        if ($statement -is [Management.Automation.Language.TypeDefinitionAst]) { $local[$statement.Name] = $statement }
+    }
+    $edits = [Collections.Generic.List[object]]::new()
+    foreach ($faculty in $Faculties) {
+        $unit = @($script:PscApi.FacultyUnits | Where-Object { $_.Name -ceq $faculty })
+        if ($unit.Count -ne 1) { continue }
+        foreach ($name in $unit[0].Declarations) {
+            if (-not $local.ContainsKey($name)) { throw "PSC's $faculty faculty declares $name, which $([IO.Path]::GetFileName($Source)) lacks." }
+            $theirs = @($script:PscDocument.Query('Declaration',$name,'',8) | Where-Object {
+                $_.Target -is [Management.Automation.Language.TypeDefinitionAst] -and $_.Target.Name -ceq $name })
+            if ($theirs.Count -ne 1) { throw "The supplied PSC source needs one $name class." }
+            $text = $theirs[0].Target.Extent.Text
+            if ($text.Replace("`r`n","`n") -cne $local[$name].Extent.Text.Replace("`r`n","`n")) { $script:PscSharedDrift.Add("$name ($faculty)") }
+            $edits.Add([pscustomobject]@{ Start=$local[$name].Extent.StartOffset; End=$local[$name].Extent.EndOffset; Text=$text })
+        }
+    }
+    if ($edits.Count -eq 0) { return $scope }
+    $merged = $scope.Extent.Text
+    foreach ($edit in @($edits | Sort-Object Start -Descending)) {
+        $merged = $merged.Remove($edit.Start,$edit.End-$edit.Start).Insert($edit.Start,$edit.Text)
+    }
+    $scope = [Management.Automation.Language.Parser]::ParseInput($merged,$Source,[ref]$null,[ref]$errors)
+    if ($errors) { throw $errors[0] }
+    return $scope
+}
+
+function New-PscModuleImage {
+    param([string] $Compiler, [string] $Directory, [string] $Name, [string] $Source, [string[]] $Classes,
+          [string[]] $Faculties = @())
+    $scope = Get-PscSharedModuleSource $Compiler $Source $Faculties
     $image = New-PscDeclarationImage $Compiler $Directory $Name $scope $Classes
     # Remove exactly the lowered top-level declarations from the packaged
     # script, using the same parser-owned extents passed to the compiler.
@@ -2918,7 +3008,7 @@ function New-PscModuleImage {
 }
 
 function New-PscGeometryLibrary {
-    param([string] $Compiler, [string] $Directory, [byte[]] $Workspace)
+    param([string] $Compiler, [string] $Directory, [byte[]] $Shell)
     $api = & $Compiler -Mode Api -ErrorAction Stop
     $doc = $api.OpenDocument($Compiler)
     $scope = $doc.Query('Declaration','PscElfCodeLibrary','',2)[0].Target.Parent.Parent
@@ -2930,8 +3020,8 @@ function New-PscGeometryLibrary {
     $exports = [array]::CreateInstance($export,2)
     $path = Join-Path $Directory ("geometry-" + [guid]::NewGuid().ToString('N') + '.dll')
     try {
-        [IO.File]::WriteAllBytes($path,$Workspace)
-        $methods = & $Compiler -Mode AnalyzeCilIr -MetadataOnly -AssemblyPath $path -ClassName ConsoleTabs `
+        [IO.File]::WriteAllBytes($path,$Shell)
+        $methods = & $Compiler -Mode AnalyzeCilIr -MetadataOnly -AssemblyPath $path -ClassName ShellTabs `
             -MethodNames DistanceSquared,PinchSize -ErrorAction Stop
     }
     finally { [IO.File]::Delete($path) }
@@ -3014,29 +3104,34 @@ function New-PscStockApps {
     finally { $stage.Delete($true) }
 }
 
-function New-PscWorkspaceImages {
+function New-PscShellImages {
     param([string] $Compiler, [string] $Directory)
-    $classes = @('WorkspaceTab','SettingCard','SettingsTab','TabStrip','ConsoleTabs','SurfaceSession',
+    $classes = @('ShellTab','SettingCard','SettingsTab','TabStrip','ShellTabs','SurfaceSession',
         'SurfaceTheme','SurfaceHitNode','SurfaceHitTree','SurfaceDrawList','SurfaceSettingsScene','AndroidCanvasBridge')
     if ($SettingsFirst) { $classes += 'ControlDeck','AndroidSettings' }
-    $workspace = New-PscModuleImage $Compiler $Directory 'Pwsh.Workspace' `
-        (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') $classes
+    # The hit tree, draw list, canvas bridge and terminal parser are PSC's
+    # Surface, AndroidSurface and Terminal faculties when PSC has them.
+    $shell = New-PscModuleImage $Compiler $Directory 'Pwsh.Shell' `
+        (Join-Path $script:RepositoryRoot 'modules/Shell.psm1') $classes @('Surface','AndroidSurface')
     $terminal = New-PscModuleImage $Compiler $Directory 'Pwsh.Terminal' `
         (Join-Path $script:RepositoryRoot 'modules/Console.psm1') @(
-            'ConsoleStyle','ConsoleCells','ConsoleWidth','ConsoleActionKind','ConsoleAction','ConsoleParser','ConsoleSgr')
-    $type = $workspace.Assembly.GetType('ConsoleTabs',$true)
-    if (!$type.GetMethod('Open',[type[]]@([string])).IsStatic) { throw 'Missing workspace entry.' }
-    # The first workspace exposed an older compiler returning the new value
+            'ConsoleStyle','ConsoleCells','ConsoleWidth','ConsoleActionKind','ConsoleAction','ConsoleParser','ConsoleSgr') @('Terminal')
+    if ($script:PscSharedDrift -and $script:PscSharedDrift.Count) {
+        Write-Host "  Using PSC's copy of: $($script:PscSharedDrift -join ', ') (the module's copy differs)."
+    }
+    $type = $shell.Assembly.GetType('ShellTabs',$true)
+    if (!$type.GetMethod('Open',[type[]]@([string])).IsStatic) { throw 'Missing shell entry.' }
+    # The first shell exposed an older compiler returning the new value
     # from postfix ++. Refuse that compiler before assembling the APK.
     $tabs = [Activator]::CreateInstance($type)
     $tabs.OpenSettings()
     if ($tabs.Active.Id -ne 1) { throw 'PSC did not preserve postfix tab allocation. Run tools/Test-PscUnary.ps1.' }
     $script:ConsoleScriptBytes = $terminal.Script
-    return [pscustomobject]@{ Workspace=$workspace.Bytes; Terminal=$terminal.Bytes; Type=$type }
+    return [pscustomobject]@{ Shell=$shell.Bytes; Terminal=$terminal.Bytes; Type=$type }
 }
 
 function New-ManagedHostAssemblyBytes {
-    param([type] $WorkspaceType,[type] $SurfaceType)
+    param([type] $ShellType,[type] $SurfaceType)
     # Dev.MansfieldPlumbing.Pwsh: the managed entries the emitted native host
     # reaches through coreclr_create_delegate. It references SMA and CoreLib
     # only; no Android binding assembly is loaded or referenced.
@@ -3072,16 +3167,16 @@ function New-ManagedHostAssemblyBytes {
         # Borrowed for this NativeActivity invocation; never publish one
         # process-global current Activity. native_activity.h owns its lifetime.
         $nativeActivity = [Linq.Expressions.Expression]::Parameter([IntPtr], 'nativeActivity')
-        $workspace = [Linq.Expressions.Expression]::Parameter([object], 'workspace')
-        $openWorkspace = New-ClrConstant $null ([object])
-        if ($WorkspaceType) {
-            $openWorkspace = New-StaticCall (Get-ExactMethod $WorkspaceType 'Open' @([string])) @(
+        $shell = [Linq.Expressions.Expression]::Parameter([object], 'shell')
+        $openShell = New-ClrConstant $null ([object])
+        if ($ShellType) {
+            $openShell = New-StaticCall (Get-ExactMethod $ShellType 'Open' @([string])) @(
                 (New-ClrProperty $null (Get-ExactProperty ([AppContext]) 'BaseDirectory')))
         }
         $runspaceType = [Management.Automation.Runspaces.Runspace]
         $issVar = [Linq.Expressions.Expression]::Variable([Management.Automation.Runspaces.InitialSessionState], 'iss')
         $runspaceVar = [Linq.Expressions.Expression]::Variable($runspaceType, 'runspace')
-        $shellVar = [Linq.Expressions.Expression]::Variable([powershell], 'shell')
+        $shellVar = [Linq.Expressions.Expression]::Variable([powershell], 'powershell')
         $resultVar = [Linq.Expressions.Expression]::Variable([int], 'result')
         $filesVar = [Linq.Expressions.Expression]::Variable([string], 'files')
         $profileVar = [Linq.Expressions.Expression]::Variable([string], 'profile')
@@ -3098,7 +3193,7 @@ function New-ManagedHostAssemblyBytes {
             (New-ClrProperty $first (Get-ExactProperty ([psobject]) 'BaseObject')), [int])
         $nativeHostType = $module.DefineType('Dev.MansfieldPlumbing.Pwsh.NativeHost',
             [Reflection.TypeAttributes]'Public,Abstract,Sealed,BeforeFieldInit')
-        $panel = if ($SettingsFirst) { $WorkspaceType.Assembly.GetType('AndroidSettings',$true) }
+        $panel = if ($SettingsFirst) { $ShellType.Assembly.GetType('AndroidSettings',$true) }
         $bindPeers = Add-NativePeerMethods -Module $module -Owner $nativeHostType -Panel $panel -LogWrite $logWrite -ErrorPriority $errorPriority
         $concat = Get-ExactMethod ([string]) 'Concat' @([string], [string])
         $hexText = { param($value) New-ClrCall $value (Get-ExactMethod ([int]) 'ToString' @([string])) @((New-ClrConstant 'x8' ([string]))) }
@@ -3375,7 +3470,7 @@ function New-ManagedHostAssemblyBytes {
             (New-ClrCall $sessionState (Get-ExactMethod ([Management.Automation.Runspaces.SessionStateProxy]) 'SetVariable' @([string], [object])) @(
                 (New-ClrConstant 'NativeActivityHandle' ([string])), [Linq.Expressions.Expression]::Convert($nativeActivity, [object]))),
             (New-ClrCall $sessionState (Get-ExactMethod ([Management.Automation.Runspaces.SessionStateProxy]) 'SetVariable' @([string], [object])) @(
-                (New-ClrConstant 'InitialWorkspace' ([string])), $workspace)),
+                (New-ClrConstant 'InitialShell' ([string])), $shell)),
             (New-ClrAssign $shellVar (New-StaticCall (Get-ExactMethod ([powershell]) 'Create' @($runspaceType)) @($runspaceVar))),
             (New-ClrCall $shellVar (Get-ExactMethod ([powershell]) 'AddScript' @([string])) @((New-ClrConstant '0x50575348' ([string])))),
             (New-ClrAssign $resultVar $firstValue),
@@ -3385,9 +3480,9 @@ function New-ManagedHostAssemblyBytes {
             $startPhase,
             $resultVar)
         # Keep SMA references inside Run. The caller can open the compiled
-        # workspace and its preferences before JIT compilation of this method.
+        # shell and its preferences before JIT compilation of this method.
         $run = Add-PersistedMethod $nativeHostType 'Run' ([Reflection.MethodAttributes]'Private,Static,HideBySig') ([int]) @([IntPtr],[object]) `
-            ([Func[IntPtr,object,int]]) @($nativeActivity,$workspace) (New-ClrBlock (@($issVar, $runspaceVar, $shellVar, $resultVar, $filesVar, $profileVar, $moduleShell, $profileShell, $stateShell, $startCommand) +
+            ([Func[IntPtr,object,int]]) @($nativeActivity,$shell) (New-ClrBlock (@($issVar, $runspaceVar, $shellVar, $resultVar, $filesVar, $profileVar, $moduleShell, $profileShell, $stateShell, $startCommand) +
                 $(if ($Startup -eq 'ConsoleHost') { @($appDirVar, $userDirVar, $markerVar) } else { @() })) @($try))
         # RunPowerShell returns the HResult of any exception, and the native
         # host logs it. Report the underlying error inside its own try so the
@@ -3447,7 +3542,7 @@ function New-ManagedHostAssemblyBytes {
             (& $setPrivateDirectory 'TMPDIR' $privateCache 'tmp'),
             (& $setPrivateDirectory 'XDG_CACHE_HOME' $privateCache 'xdg'))
         $initial = [Linq.Expressions.Expression]::Variable([object], 'initial')
-        $ready = if ($WorkspaceType) { & $mark 'WORKSPACE PSC opened before Run' }
+        $ready = if ($ShellType) { & $mark 'SHELL PSC opened before Run' }
                  else { [Linq.Expressions.Expression]::Empty() }
         $start = $run
         $peerMark = 'PEERS REGISTERED 2'
@@ -3466,7 +3561,7 @@ function New-ManagedHostAssemblyBytes {
                 $initializeEnvironment,
                 (New-StaticCall $bindPeers @($nativeActivity)),
                 (& $mark $peerMark),
-                (New-ClrAssign $initial $openWorkspace),
+                (New-ClrAssign $initial $openShell),
                 $ready,
                 (New-StaticCall $start @($nativeActivity,$initial)))), $catch)))
         # Gate 2a, kept as an in-process invariant: the host calls it first
@@ -3485,12 +3580,12 @@ function New-ManagedHostAssemblyBytes {
 
 function Add-GeneratedAssemblyCandidates {
     $generated = [ordered]@{}
-    $workspaceType = $null
+    $shellType = $null
     $surfaceType = $null
     if ($PscPath -and $Startup -eq 'ConsoleHost') {
-        $workspace = New-PscWorkspaceImages -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
+        $shell = New-PscShellImages -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
             -Directory ([IO.Path]::GetDirectoryName($script:ApkPath))
-        $workspaceType = $workspace.Type
+        $shellType = $shell.Type
         if ($SurfacePath) {
             $appImage = New-PscSurfaceImage (Resolve-Path -LiteralPath $PscPath).ProviderPath `
                 ([IO.Path]::GetDirectoryName($script:ApkPath)) (Resolve-Path -LiteralPath $SurfacePath).ProviderPath
@@ -3499,17 +3594,17 @@ function Add-GeneratedAssemblyCandidates {
         }
         if ($Architecture -eq 'arm64') {
             $script:BuildContext.Geometry = New-PscGeometryLibrary (Resolve-Path -LiteralPath $PscPath).ProviderPath `
-                ([IO.Path]::GetDirectoryName($script:ApkPath)) $workspace.Workspace
+                ([IO.Path]::GetDirectoryName($script:ApkPath)) $shell.Shell
         }
-        $generated['Pwsh.Workspace.dll'] = $workspace.Workspace
-        $generated['Pwsh.Terminal.dll'] = $workspace.Terminal
+        $generated['Pwsh.Shell.dll'] = $shell.Shell
+        $generated['Pwsh.Terminal.dll'] = $shell.Terminal
         $generated['PSC.AndroidInterop.dll'] = New-PscAndroidInteropImage `
             -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
             -Directory ([IO.Path]::GetDirectoryName($script:ApkPath)) -Slots $script:JniFunctionTable
         $stock=New-PscStockApps (Resolve-Path -LiteralPath $PscPath).ProviderPath ([IO.Path]::GetDirectoryName($script:ApkPath))
         foreach ($entry in $stock.GetEnumerator()) { $generated.Add($entry.Key,$entry.Value) }
     }
-    $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -WorkspaceType $workspaceType -SurfaceType $surfaceType
+    $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -ShellType $shellType -SurfaceType $surfaceType
     foreach ($item in $generated.GetEnumerator()) {
         $script:BuildContext.PayloadCandidates.Add([pscustomobject]@{
             Name = $item.Key
@@ -3531,7 +3626,7 @@ function Invoke-SelectionStep {
         throw "Payload '$Payload' is not built yet. Only Minimal is."
     }
     $manifest = @(Get-MinimalAssemblyManifest)
-    if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Workspace.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll','PowerPad.Document.dll','Pwsh.Stock.Cube.dll' }
+    if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Shell.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll','PowerPad.Document.dll','Pwsh.Stock.Cube.dll' }
     if ($SurfacePath) { $manifest += 'Pwsh.Surface.dll' }
     Add-GeneratedAssemblyCandidates
 
@@ -4499,6 +4594,200 @@ function New-ElfPayloadLibrary {
     }
 }
 
+function New-PscElfPayloadLibrary {
+    # The same one-symbol payload library, written by PSC's ElfEncoding faculty
+    # (PscElfCodeLibrary) instead of New-ElfPayloadLibrary. Returns $null
+    # without -PscPath. Test-ElfPayloadLibrary checks either writer's output.
+    param(
+        [Parameter(Mandatory)][string] $Soname,
+        [Parameter(Mandatory)][string] $SymbolName,
+        [Parameter(Mandatory)][byte[]] $Payload,
+        [int] $PageSize = 16384
+    )
+
+    $assembly = Get-PscFaculty -Faculty 'ElfEncoding'
+    if ($null -eq $assembly) { return $null }
+    $elf = Get-ElfConstants
+    $exportType = $assembly.GetType('PscElfExport', $true)
+    $libraryType = $assembly.GetType('PscElfCodeLibrary', $true)
+    $exports = [Array]::CreateInstance($exportType, 1)
+    $exports.SetValue($exportType::CreateData($SymbolName, $Payload), 0)
+    [byte[]]$bytes = $libraryType::Build([int]$script:Target.ElfClass, [uint16]$elf[$script:Target.Machine],
+        [uint32](Get-ElfHeaderFlags), $Soname, $exports, $PageSize)
+    $symbol = (Read-ElfImage -Image $bytes).Resolved[$SymbolName]
+    if ($null -eq $symbol) { throw "PSC's library does not resolve '$SymbolName'." }
+
+    [pscustomobject]@{
+        Bytes         = $bytes
+        PayloadOffset = [long]$symbol.Value
+        SymbolName    = $SymbolName
+        Soname        = $Soname
+    }
+}
+
+function New-PscElfCodeLibrary {
+    <#
+        The same library New-ElfCodeLibrary writes, linked by PSC's
+        PscElfCodeLibrary.Link. Each function is encoded here at offsets from
+        its own start: branches to its labels are final, and every step that
+        reaches an import slot or a data label leaves a placeholder that PSC
+        completes once it has laid the image out. Data labels become hidden
+        exports, so the dynamic symbols stay the functions alone. Returns the
+        same record as New-ElfCodeLibrary, with the addresses PSC chose, or
+        $null without -PscPath or for an instruction set PSC cannot complete.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Soname,
+        [Parameter(Mandatory)][string[]] $Needed,
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Functions,
+        [System.Collections.IDictionary] $Data = @{},
+        [System.Collections.IDictionary] $WritableData = @{},
+        [switch] $NoDelete,
+        [int] $PageSize = 16384,
+        [string] $InstructionSet = ''
+    )
+
+    $isa = if ($InstructionSet) { Get-InstructionSet -Isa $InstructionSet } else { Get-InstructionSet }
+    if ($isa.Id -notin 'A64', 'X64') { return $null }
+    $assembly = Get-PscFaculty -Faculty 'ElfEncoding'
+    if ($null -eq $assembly) { return $null }
+    # A PSC from before PscElfCodeLibrary.Link keeps the local writer.
+    if ($null -eq $assembly.GetType('PscElfPointerSlot', $false)) { return $null }
+    $exportType = $assembly.GetType('PscElfExport', $true)
+    $importType = $assembly.GetType('PscElfImport', $true)
+    $fixupType = $assembly.GetType('PscElfFixup', $true)
+    $kindType = $assembly.GetType('PscElfFixupKind', $true)
+    $slotType = $assembly.GetType('PscElfPointerSlot', $true)
+    $libraryType = $assembly.GetType('PscElfCodeLibrary', $true)
+    $elf = Get-ElfConstants
+
+    $imports = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in $Functions.PSBase.Keys) {
+        foreach ($step in $Functions[$name]) {
+            if ($step['Import'] -and -not $imports.Contains($step['Import'])) { $imports.Add($step['Import']) }
+        }
+    }
+    $importObject = [ordered]@{}
+    foreach ($name in $imports) { $importObject[$name] = $importType::Create($name) }
+
+    # Data first, so fixups and pointer slots can name it.
+    $exportObject = [ordered]@{}
+    foreach ($label in $Data.PSBase.Keys) {
+        $export = $exportType::CreateData($label, [byte[]]$Data[$label]); $export.Hidden = $true
+        $exportObject[$label] = $export
+    }
+    foreach ($label in $WritableData.PSBase.Keys) {
+        if ($exportObject.Contains($label)) { throw "Data label '$label' is defined twice." }
+        $entry = $WritableData[$label]
+        [byte[]] $bytes = if ($entry -is [System.Collections.IDictionary]) { $entry.Bytes } else { $entry }
+        $export = $exportType::CreateWritable($label, $bytes); $export.Hidden = $true
+        $exportObject[$label] = $export
+    }
+    $exports = @($Functions.PSBase.Keys)
+    foreach ($name in $exports) {
+        if ($exportObject.Contains($name)) { throw "'$name' is both a function and a data label." }
+        $exportObject[$name] = $exportType::Create($name, [byte[]]@(0))
+    }
+    foreach ($label in $WritableData.PSBase.Keys) {
+        $entry = $WritableData[$label]
+        if ($entry -isnot [System.Collections.IDictionary]) { continue }
+        $pointers = @($entry.Pointers)
+        $slots = [Array]::CreateInstance($slotType, $pointers.Count)
+        for ($i = 0; $i -lt $pointers.Count; $i++) {
+            if (-not $exportObject.Contains($pointers[$i].Target)) { throw "Writable '$label' points at undefined label '$($pointers[$i].Target)'." }
+            $slots.SetValue($slotType::Create([int]$pointers[$i].At, $exportObject[$pointers[$i].Target]), $i)
+        }
+        $exportObject[$label].Slots = $slots
+    }
+
+    $localLabels = @{}
+    foreach ($name in $exports) {
+        $localLabels[$name] = @{}
+        $size = 0
+        foreach ($step in $Functions[$name]) {
+            if ($step.Op -eq 'label') {
+                if ($localLabels[$name].ContainsKey($step.Name)) { throw "$name defines label '$($step.Name)' twice." }
+                $localLabels[$name][$step.Name] = $size
+            }
+            $size += & $isa.Length -Step $step
+        }
+        $code = [System.Collections.Generic.List[byte]]::new()
+        $fixups = [System.Collections.Generic.List[object]]::new()
+        [long]$pc = 0
+        foreach ($step in $Functions[$name]) {
+            $length = & $isa.Length -Step $step
+            $reach = $null
+            if ($step['Import']) { $reach = $importObject[$step['Import']] }
+            elseif ($step['Data']) {
+                if (-not $exportObject.Contains($step['Data'])) { throw "$name refers to undefined data '$($step['Data'])'." }
+                $reach = $exportObject[$step['Data']]
+            }
+            if ($null -ne $reach) {
+                if ($isa.Id -eq 'X64') {
+                    $kind = 'X64Rip32'; $at = $pc + $length - 4; $target = $pc + $length
+                } else {
+                    $kind = switch ($step.Op) {
+                        'adr-data' { 'A64Adr' }
+                        'lea-data' { 'A64PageAdd' }
+                        'load32-data' { 'A64PageLoad32' }
+                        { $_ -in 'tail', 'call-import', 'call-data', 'load64-data', 'load-got' } { 'A64PageLoad' }
+                        default { throw "No PSC fixup for A64 step '$($step.Op)'." }
+                    }
+                    $at = $pc; $target = if ($kind -eq 'A64Adr') { $pc } else { $pc -band -4096 }
+                }
+                $value = [Enum]::Parse($kindType, $kind)
+                $fixup = if ($step['Import']) { $fixupType::ToImport([int]$at, $value, $reach) } else { $fixupType::ToExport([int]$at, $value, $reach) }
+                $fixups.Add($fixup)
+            } elseif ($step['Label']) {
+                if (-not $localLabels[$name].ContainsKey($step['Label'])) { throw "$name branches to undefined label '$($step['Label'])'." }
+                $target = $localLabels[$name][$step['Label']]
+            } else { $target = 0 }
+            $bytes = [byte[]]@(& $isa.Encode -Step $step -Pc $pc -Target $target)
+            if ($bytes.Length -ne $length) { throw "$($isa.Name) step '$($step.Op)' encoded to $($bytes.Length) bytes, expected $length." }
+            $code.AddRange($bytes)
+            $pc += $length
+        }
+        $exportObject[$name].Code = $code.ToArray()
+        $list = [Array]::CreateInstance($fixupType, $fixups.Count)
+        for ($i = 0; $i -lt $fixups.Count; $i++) { $list.SetValue($fixups[$i], $i) }
+        $exportObject[$name].Fixups = $list
+    }
+
+    $names = @($exportObject.PSBase.Keys)
+    $exportArray = [Array]::CreateInstance($exportType, $names.Count)
+    for ($i = 0; $i -lt $names.Count; $i++) { $exportArray.SetValue($exportObject[$names[$i]], $i) }
+    $importArray = [Array]::CreateInstance($importType, $imports.Count)
+    for ($i = 0; $i -lt $imports.Count; $i++) { $importArray.SetValue($importObject[$imports[$i]], $i) }
+    [uint64]$flags1 = if ($NoDelete) { [uint64]$elf['DF_1_NODELETE'] } else { 0 }
+    $linked = $libraryType::Link([int]$script:Target.ElfClass, [uint16]$elf[$script:Target.Machine], [uint32]0, $Soname,
+        [string[]]$Needed, $exportArray, $importArray, $flags1, $PageSize)
+
+    $address = @{}
+    for ($i = 0; $i -lt $names.Count; $i++) { $address[$names[$i]] = [long]$linked.ExportAt[$i] }
+    $functionOffset = [ordered]@{}
+    $labels = @{}
+    foreach ($name in $exports) {
+        $functionOffset[$name] = $address[$name]
+        $labels[$name] = @{}
+        foreach ($label in $localLabels[$name].PSBase.Keys) { $labels[$name][$label] = $address[$name] + $localLabels[$name][$label] }
+    }
+    $gotSlot = @{}
+    for ($i = 0; $i -lt $imports.Count; $i++) { $gotSlot[$imports[$i]] = [long]$linked.ImportAt[$i] }
+
+    [pscustomobject]@{
+        Bytes     = [byte[]]$linked.Bytes
+        Soname    = $Soname
+        Exports   = $functionOffset
+        Imports   = @($imports)
+        GotSlots  = $gotSlot
+        DataAt    = $address
+        Labels    = $labels
+        Functions = $Functions
+        Isa       = $isa.Id
+        StateBit  = $isa.StateBit
+    }
+}
+
 function New-ElfCodeLibrary {
     <#
         A library with exported functions and imported functions reached through
@@ -4524,6 +4813,11 @@ function New-ElfCodeLibrary {
         # The instruction set of Functions; the target's own when empty.
         [string] $InstructionSet = ''
     )
+
+    # PSC links the library when -PscPath names it and it can complete this
+    # instruction set; this writer stays the fallback and the arm32 path.
+    $psc = New-PscElfCodeLibrary @PSBoundParameters
+    if ($null -ne $psc) { return $psc }
 
     $elf = Get-ElfConstants
     $L = Get-ElfLayout -Class $script:Target.ElfClass
@@ -5340,6 +5634,8 @@ function New-A64MovWide {
     # MOVZ / MOVN: sf opc 100101 hw imm16 Rd
     param([ValidateSet('movz', 'movn')][string] $Op, [ValidateRange(0, 31)][int] $Rd,
           [ValidateRange(0, 65535)][int] $Imm16, [bool] $Is64 = $true)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64MovWide($Op, $Rd, $Imm16, $Is64) }
     $opc = if ($Op -eq 'movz') { 2 } else { 0 }
     [uint32]((([uint32]$Is64) -shl 31) -bor ($opc -shl 29) -bor (0x25 -shl 23) -bor ($Imm16 -shl 5) -bor $Rd)
 }
@@ -5347,12 +5643,16 @@ function New-A64MovWide {
 function New-A64MovRegister {
     # MOV Rd, Rm is ORR Rd, ZR, Rm: sf 01 01010 00 0 Rm 000000 11111 Rd
     param([ValidateRange(0, 30)][int] $Rd, [ValidateRange(0, 30)][int] $Rm, [bool] $Is64 = $true)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64MovRegister($Rd, $Rm, $Is64) }
     [uint32]((([uint32]$Is64) -shl 31) -bor (0x2A000000) -bor ($Rm -shl 16) -bor (31 -shl 5) -bor $Rd)
 }
 
 function New-A64Adr {
     # ADR / ADRP: op immlo 10000 immhi Rd, signed 21-bit immediate
     param([ValidateSet('adr', 'adrp')][string] $Op, [ValidateRange(0, 30)][int] $Rd, [long] $Imm21)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64Adr($Op, $Rd, $Imm21) }
     if ($Imm21 -lt -1048576 -or $Imm21 -gt 1048575) { throw "$Op immediate $Imm21 is out of range." }
     $value = [uint32]($Imm21 -band 0x1FFFFF)
     $opBit = if ($Op -eq 'adrp') { 1 } else { 0 }
@@ -5362,6 +5662,8 @@ function New-A64Adr {
 function New-A64LdrUnsigned {
     # LDR Xt, [Xn, #imm]: 11 111 0 01 01 imm12 Rn Rt, imm12 = offset / 8
     param([ValidateRange(0, 30)][int] $Rt, [ValidateRange(0, 31)][int] $Rn, [ValidateRange(0, 32760)][int] $Offset)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64LoadStore('ldr64', $Rt, $Rn, $Offset) }
     if ($Offset % 8) { throw "LDR offset $Offset is not a multiple of 8." }
     [uint32](0xF9400000u -bor (($Offset / 8) -shl 10) -bor ($Rn -shl 5) -bor $Rt)
 }
@@ -5369,6 +5671,8 @@ function New-A64LdrUnsigned {
 function New-A64BranchRegister {
     # BR / RET: 1101011 0 0 opc 11111 000000 Rn 00000
     param([ValidateSet('br', 'ret')][string] $Op, [ValidateRange(0, 30)][int] $Rn = 30)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64BranchRegister($Op, $Rn) }
     $opc = if ($Op -eq 'ret') { 2 } else { 0 }
     [uint32](0xD61F0000u -bor ($opc -shl 21) -bor ($Rn -shl 5))
 }
@@ -5378,6 +5682,8 @@ function New-A64PairTransfer {
     # opc 10 101 0 mode L imm7 Rt2 Rn Rt; the offset is imm7 * 8.
     param([ValidateSet('stp-pre', 'ldp-post', 'stp', 'ldp')][string] $Op, [ValidateRange(0, 30)][int] $Rt,
           [ValidateRange(0, 30)][int] $Rt2, [ValidateRange(0, 31)][int] $Rn = 31, [int] $Offset)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64PairTransfer($Op, $Rt, $Rt2, $Rn, $Offset) }
     if ($Offset % 8 -or $Offset -lt -512 -or $Offset -gt 504) { throw "$Op offset $Offset is not a multiple of 8 in [-512, 504]." }
     $base = switch ($Op) { 'stp-pre' { 0xA9800000u } 'ldp-post' { 0xA8C00000u } 'stp' { 0xA9000000u } 'ldp' { 0xA9400000u } }
     [uint32]($base -bor (([long]($Offset / 8) -band 0x7F) -shl 15) -bor ($Rt2 -shl 10) -bor ($Rn -shl 5) -bor $Rt)
@@ -5386,18 +5692,24 @@ function New-A64PairTransfer {
 function New-A64AddImmediate {
     # ADD Xd, Xn|SP, #imm12: 1 0 0 100010 0 imm12 Rn Rd. Register 31 is SP here.
     param([ValidateRange(0, 31)][int] $Rd, [ValidateRange(0, 31)][int] $Rn, [ValidateRange(0, 4095)][int] $Imm)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64AddImmediate($Rd, $Rn, $Imm) }
     [uint32](0x91000000u -bor ($Imm -shl 10) -bor ($Rn -shl 5) -bor $Rd)
 }
 
 function New-A64AddRegister {
     # ADD Xd, Xn, Xm: 1 0 0 01011 00 0 Rm 000000 Rn Rd
     param([ValidateRange(0, 30)][int] $Rd, [ValidateRange(0, 30)][int] $Rn, [ValidateRange(0, 30)][int] $Rm)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64AddRegister($Rd, $Rn, $Rm) }
     [uint32](0x8B000000u -bor ($Rm -shl 16) -bor ($Rn -shl 5) -bor $Rd)
 }
 
 function New-A64CompareImmediate {
     # CMP Wn, #imm12 is SUBS WZR, Wn, #imm12: 0 1 1 100010 0 imm12 Rn 11111
     param([ValidateRange(0, 30)][int] $Rn, [ValidateRange(0, 4095)][int] $Imm)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64CompareImmediate($Rn, $Imm) }
     [uint32](0x7100001Fu -bor ($Imm -shl 10) -bor ($Rn -shl 5))
 }
 
@@ -5406,6 +5718,8 @@ function New-A64LoadStore {
     # offset / 8; LDR W: 10 111 0 01 01, imm12 = offset / 4.
     param([ValidateSet('ldr64', 'ldr32', 'str64')][string] $Op, [ValidateRange(0, 30)][int] $Rt,
           [ValidateRange(0, 31)][int] $Rn, [int] $Offset)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64LoadStore($Op, $Rt, $Rn, $Offset) }
     $scale = if ($Op -eq 'ldr32') { 4 } else { 8 }
     if ($Offset % $scale -or $Offset -lt 0 -or $Offset / $scale -gt 4095) { throw "$Op offset $Offset is not a multiple of $scale in range." }
     $base = switch ($Op) { 'ldr64' { 0xF9400000u } 'ldr32' { 0xB9400000u } 'str64' { 0xF9000000u } }
@@ -5416,6 +5730,8 @@ function New-A64Branch {
     # B imm26; B.cond imm19 cond; CBZ/CBNZ sf 011010 op imm19 Rt. The distance
     # is in instructions and must fit the field exactly.
     param([ValidateSet('b', 'b.hs', 'cbz', 'cbnz')][string] $Op, [long] $Distance, [int] $Rt = 0, [bool] $Is64 = $false)
+    $psc = Get-PscNativeEncoding
+    if ($null -ne $psc) { return [uint32]$psc::A64Branch($Op, $Distance, $Rt, $Is64) }
     if ($Distance % 4) { throw "$Op distance $Distance is not a multiple of 4." }
     $words = [long]($Distance / 4)
     $bits = if ($Op -eq 'b') { 26 } else { 19 }
@@ -7066,7 +7382,10 @@ function Invoke-NativeStep {
         throw "The contract targets machine $expectedMachine; ELF.h declares EM_AARCH64 as $((Get-ElfConstants)['EM_AARCH64'])."
     }
 
-    $library = New-ElfPayloadLibrary -Soname $soname -SymbolName $symbol -Payload $storeBytes -PageSize $pageSize
+    $library = New-PscElfPayloadLibrary -Soname $soname -SymbolName $symbol -Payload $storeBytes -PageSize $pageSize
+    if ($null -eq $library) {
+        $library = New-ElfPayloadLibrary -Soname $soname -SymbolName $symbol -Payload $storeBytes -PageSize $pageSize
+    }
     $report = Test-ElfPayloadLibrary -Library $library -Payload $storeBytes
 
     $outputDirectory = Join-Path $OutputDirectory $script:Target.Abi
@@ -7197,8 +7516,9 @@ function New-JavaPeerDex {
     }
     $baseDescriptor = 'Landroid/app/NativeActivity;'
     $voidProto = @{ Shorty = 'V'; Return = 'V'; Parameters = @() }
-    $resultProto = @{ Shorty = 'VIIL'; Return = 'V'; Parameters = @('I', 'I', 'Landroid/content/Intent;') }
-    $permissionProto = @{ Shorty = 'VILL'; Return = 'V'; Parameters = @('I', '[Ljava/lang/String;', '[I') }
+    $contract = Get-JavaPeerContract
+    $resultProto = $contract.Result
+    $permissionProto = $contract.Permission
     $loadProto = @{ Shorty = 'VL'; Return = 'V'; Parameters = @('Ljava/lang/String;') }
     $methods = @(
         @{ Class = $baseDescriptor; Name = '<init>'; Proto = $voidProto },
@@ -7215,18 +7535,18 @@ function New-JavaPeerDex {
     # A java.lang.reflect.Proxy over this handler implements interfaces that
     # older Android versions lack, which the class itself could not name.
     $interfaces = @('Ljava/lang/reflect/InvocationHandler;')
-    $invokeProto = @{ Shorty = 'LLLL'; Return = 'Ljava/lang/Object;'; Parameters = @('Ljava/lang/Object;', 'Ljava/lang/reflect/Method;', '[Ljava/lang/Object;') }
+    $invokeProto = $contract.Natives['invoke']
     $methods += @{ Class = $ClassDescriptor; Name = 'invoke'; Proto = $invokeProto }
     $protos = @($voidProto, $resultProto, $permissionProto, $loadProto, $invokeProto)
     if ($SettingsFirst) {
-        $interfaces += 'Landroid/view/View$OnClickListener;'
-        $click = @{ Shorty = 'VL'; Return = 'V'; Parameters = @('Landroid/view/View;') }
+        $interfaces += @('Landroid/view/View$OnClickListener;')
+        $click = $contract.Natives['onClick']
         $protos += $click
         $methods += @{ Class = $ClassDescriptor; Name = 'onClick'; Proto = $click }
         if ($SurfacePath) {
             $interfaces += 'Landroid/view/View$OnKeyListener;', 'Landroid/view/View$OnTouchListener;', 'Ljava/lang/Runnable;'
-            $touch = @{ Shorty = 'ZLL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'Landroid/view/MotionEvent;') }
-            $key = @{ Shorty = 'ZLIL'; Return = 'Z'; Parameters = @('Landroid/view/View;', 'I', 'Landroid/view/KeyEvent;') }
+            $touch = $contract.Natives['onTouch']
+            $key = $contract.Natives['onKey']
             $protos += $touch,$key
             $methods += @{ Class = $ClassDescriptor; Name = 'run'; Proto = $voidProto },
                 @{ Class = $ClassDescriptor; Name = 'onTouch'; Proto = $touch },
@@ -7336,8 +7656,65 @@ function New-JavaPeerDex {
     }
 }
 
+function ConvertTo-PscDexImage {
+    <#
+        Writes the plan with PSC's Dex faculty. PSC sorts its own pools; they
+        must come out as the plan's, because the plan's instructions already
+        carry its indices.
+    #>
+    param([Parameter(Mandatory)][pscustomobject] $Plan, [Parameter(Mandatory)][System.Reflection.Assembly] $Assembly)
+
+    $protoType = $Assembly.GetType('PscDexProto', $true)
+    $methodType = $Assembly.GetType('PscDexMethodRef', $true)
+    $codeType = $Assembly.GetType('PscDexCode', $true)
+    $classMethodType = $Assembly.GetType('PscDexClassMethod', $true)
+    $pool = $Assembly.GetType('PscDexPool', $true)::new()
+    $proto = @{}
+    foreach ($p in $Plan.SortedProtos) {
+        $value = $protoType::Create($p.Shorty, $p.Return, [string[]]@($p.Parameters))
+        $proto[$value.Key()] = $value
+        $pool.AddProto($value)
+    }
+    $refs = @{}
+    foreach ($m in $Plan.SortedMethods) {
+        $key = & $Plan.ProtoKey $m.Return $m.Parameters
+        $ref = $methodType::Create($m.Class, $m.Name, $proto[$key])
+        $refs[$ref.Key()] = $ref
+        $pool.AddMethod($ref)
+    }
+    foreach ($t in $Plan.SortedTypes) { $pool.AddType($t) }
+    foreach ($t in @($Plan.Interfaces)) { $pool.AddType($t) }
+    foreach ($t in $Plan.SortedStrings) { $pool.AddString($t) }
+    $pool.Seal()
+    if (($pool.SortedStrings -join "`n") -cne ($Plan.SortedStrings -join "`n")) { throw 'PSC sorted the DEX strings differently from the plan.' }
+    if (($pool.SortedTypes -join "`n") -cne ($Plan.SortedTypes -join "`n")) { throw 'PSC sorted the DEX types differently from the plan.' }
+    if ((@($pool.SortedProtos | ForEach-Object { $_.Key() }) -join "`n") -cne (@($Plan.SortedProtos | ForEach-Object { & $Plan.ProtoKey $_.Return $_.Parameters }) -join "`n")) { throw 'PSC sorted the DEX prototypes differently from the plan.' }
+    if ((@($pool.SortedMethods | ForEach-Object { $_.Key() }) -join "`n") -cne (@($Plan.SortedMethods | ForEach-Object { $_.Class + '->' + $_.Name + (& $Plan.ProtoKey $_.Return $_.Parameters) }) -join "`n")) { throw 'PSC sorted the DEX methods differently from the plan.' }
+
+    # Code items in the plan's order, then the class's methods without code.
+    $own = @($Plan.SortedMethods | Where-Object { $_.Class -ceq $Plan.SelfDescriptor })
+    $ordered = @($Plan.CodeBodies.Keys | ForEach-Object { $name = $_; $own | Where-Object { $_.Name -ceq $name } }) +
+        @($own | Where-Object { -not $Plan.CodeBodies.Contains($_.Name) })
+    $methods = [Array]::CreateInstance($classMethodType, $ordered.Count)
+    for ($i = 0; $i -lt $ordered.Count; $i++) {
+        $m = $ordered[$i]
+        $ref = $refs[$m.Class + '->' + $m.Name + (& $Plan.ProtoKey $m.Return $m.Parameters)]
+        $code = $null
+        if ($Plan.CodeBodies.Contains($m.Name)) {
+            $body = $Plan.CodeBodies[$m.Name]
+            $code = $codeType::Create([uint16]$body.Registers, [uint16]$body.Ins, [uint16]$body.Outs, [byte[]]$body.Insns)
+        }
+        $methods.SetValue($classMethodType::Create($ref, [uint32]$Plan.AccessFlags[$m.Name], [bool]($Plan.DirectMethods -ccontains $m.Name), $code), $i)
+    }
+    return , [byte[]]$Assembly.GetType('PscDexImage', $true)::Write($pool, $Plan.SelfDescriptor, [uint32]1, $Plan.BaseDescriptor, [string[]]@($Plan.Interfaces), $methods)
+}
+
 function ConvertTo-DexImage {
     param([Parameter(Mandatory)][pscustomobject] $Plan)
+
+    # PSC writes the image when -PscPath names a PSC with the Dex faculty.
+    $assembly = Get-PscFaculty -Faculty 'Dex' -Optional
+    if ($null -ne $assembly) { return (ConvertTo-PscDexImage -Plan $Plan -Assembly $assembly) }
 
     $NO_INDEX = [uint32]::MaxValue
     $stringCount = $Plan.SortedStrings.Length
@@ -7624,10 +8001,14 @@ function Test-JavaPeerDex {
             $flags = & $readUleb ([ref]$cursor)
             $codeOffset = & $readUleb ([ref]$cursor)
             $methodName = $strings[[int][BitConverter]::ToUInt32($Dex, $methodOffset + 8 * $methodIndex + 4)]
+            $protoAt = [int][BitConverter]::ToUInt32($Dex, 76) + 12 * [BitConverter]::ToUInt16($Dex, $methodOffset + 8 * $methodIndex + 2)
+            $listAt = [int][BitConverter]::ToUInt32($Dex, $protoAt + 8)
+            $parameterTypes = if ($listAt -eq 0) { @() } else { @(for ($p = 0; $p -lt [BitConverter]::ToUInt32($Dex, $listAt); $p++) { $types[[BitConverter]::ToUInt16($Dex, $listAt + 4 + 2 * $p)] }) }
+            $descriptorText = '(' + ($parameterTypes -join '') + ')' + $types[[int][BitConverter]::ToUInt32($Dex, $protoAt + 4)]
             $native = ($flags -band 0x100) -ne 0
             if ($native -ne ($codeOffset -eq 0)) { throw "Invalid native/code pairing for $methodName." }
             if ($codeOffset -ne 0 -and ($codeOffset % 4) -ne 0) { throw 'Misaligned DEX code item.' }
-            $readMethods[$methodName] = [pscustomobject]@{ Flags = $flags; CodeOffset = $codeOffset }
+            $readMethods[$methodName] = [pscustomobject]@{ Flags = $flags; CodeOffset = $codeOffset; Descriptor = $descriptorText }
         }
     }
     foreach ($name in @('<init>', '<clinit>', 'onActivityResult', 'n_onActivityResult', 'onRequestPermissionsResult', 'n_onRequestPermissionsResult')) {
@@ -7650,6 +8031,13 @@ function Invoke-DexStep {
     $plan = New-JavaPeerDex -ClassDescriptor $descriptor
     $bytes = [byte[]](ConvertTo-DexImage -Plan $plan)
     $report = Test-JavaPeerDex -Dex $bytes -ExpectedDescriptor $descriptor
+    # The natives read back from the DEX are the contract the host registers.
+    $contract = Get-JavaPeerContract
+    $declared = @($report.Methods.Keys | Where-Object { $report.Methods[$_].Flags -band 0x100 } | ForEach-Object { $_ + $report.Methods[$_].Descriptor })
+    $expected = @($contract.Natives.Keys | ForEach-Object { $_ + (ConvertTo-JniDescriptor $contract.Natives[$_]) })
+    if ((@($declared | Sort-Object) -join ' ') -cne (@($expected | Sort-Object) -join ' ')) {
+        throw "The Java peer declares natives $($declared -join ' ') but the host registers $($expected -join ' ')."
+    }
     $damaged = [byte[]]$bytes.Clone()
     $damaged[120] = $damaged[120] -bxor 1
     $rejected = $false
@@ -7890,12 +8278,12 @@ function Get-StartupScriptAssets {
     $root = $script:RepositoryRoot
     $files = [System.Collections.Generic.List[string]]::new()
     $files.Add((Join-Path $root 'scripts/console/Start-Console.ps1'))
-    $files.Add((Join-Path $root 'scripts/console/Workspace.ps1'))
-    $files.Add((Join-Path $root 'scripts/console/ShellFunctions.ps1'))
+    $files.Add((Join-Path $root 'scripts/console/SessionInfo.ps1'))
+    $files.Add((Join-Path $root 'scripts/console/ConsoleFunctions.ps1'))
     $files.Add((Join-Path $root 'modules/Console.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleSession.psm1'))
-    $files.Add((Join-Path $root 'modules/WorkspaceProfiles.psm1'))
-    if (!$PscPath) { $files.Add((Join-Path $root 'modules/Workspace.psm1')) }
+    $files.Add((Join-Path $root 'modules/ShellProfiles.psm1'))
+    if (!$PscPath) { $files.Add((Join-Path $root 'modules/Shell.psm1')) }
     $files.Add((Join-Path $root 'modules/AndroidCanvas.psm1'))
     $files.Add((Join-Path $root 'modules/GraphicsBindings.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleNative.psm1'))
@@ -7918,8 +8306,8 @@ function Get-StartupScriptAssets {
             # The mapped assembly is already loaded before the UI runspace.
             # Do not redeclare its types in the PowerShell module.
             $text = [IO.File]::ReadAllText($path)
-            $directive = 'using module ./Workspace.psm1'
-            if (!$text.Contains($directive)) { throw 'Workspace import missing from ConsoleSession.' }
+            $directive = 'using module ./Shell.psm1'
+            if (!$text.Contains($directive)) { throw 'Shell import missing from ConsoleSession.' }
             $byName[$name] = [Text.Encoding]::UTF8.GetBytes($text.Replace($directive,''))
         }
         else { $byName[$name] = [System.IO.File]::ReadAllBytes($path) }
@@ -7941,20 +8329,75 @@ function Get-StartupScriptAssets {
     $script:StartupScriptAssets
 }
 
+function Get-PscFaculty {
+    # Lowers one of PSC's faculties once per build from the source -PscPath
+    # names, so setup.ps1 consumes PSC's implementation instead of carrying its
+    # own. PSC's API lists each faculty's declarations, so this file never
+    # repeats them. Returns $null without -PscPath; callers then keep their
+    # local path.
+    [OutputType([System.Reflection.Assembly])]
+    param(
+        [Parameter(Mandatory)][string] $Faculty,
+        # $null, not an error, when the supplied PSC predates this faculty.
+        [switch] $Optional
+    )
+
+    if (-not $PscPath) { return $null }
+    if ($null -eq $script:PscFaculties) { $script:PscFaculties = @{} }
+    if ($script:PscFaculties.ContainsKey($Faculty)) { return $script:PscFaculties[$Faculty] }
+    if ($null -eq $script:PscDocument) {
+        $source = (Resolve-Path -LiteralPath $PscPath -ErrorAction Stop).ProviderPath
+        $script:PscApi = & $source -Mode Api -ErrorAction Stop
+        $script:PscDocument = $script:PscApi.OpenDocument($source)
+    }
+    $unit = @($script:PscApi.FacultyUnits | Where-Object { $_.Name -ceq $Faculty })
+    if ($unit.Count -ne 1) {
+        if ($Optional) { return $null }
+        throw "The supplied PSC source has no $Faculty faculty."
+    }
+    # A class or enum, not a constructor of the same name.
+    $found = @($script:PscDocument.Query('Declaration', $unit[0].Primary, '', 8) | Where-Object {
+        $_.Target -is [System.Management.Automation.Language.TypeDefinitionAst] })
+    if ($found.Count -ne 1) { throw "The supplied PSC source needs one $($unit[0].Primary) declaration." }
+    # PSC lowers only the declarations it is given, so a faculty brings the
+    # faculties it depends on, dependencies first.
+    $declarations = [System.Collections.Generic.List[string]]::new()
+    $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $visit = {
+        param($Name)
+        if (-not $visited.Add($Name)) { return }
+        $needed = @($script:PscApi.FacultyUnits | Where-Object { $_.Name -ceq $Name })
+        if ($needed.Count -ne 1) { throw "PSC's $Faculty faculty needs a $Name faculty it does not have." }
+        foreach ($dependency in @($needed[0].Dependencies)) { & $visit $dependency }
+        foreach ($declaration in $needed[0].Declarations) {
+            if (-not $declarations.Contains($declaration)) { $declarations.Add($declaration) }
+        }
+    }
+    & $visit $Faculty
+    $assembly = $script:PscApi.LowerDeclarations($found[0].Target.Parent.Parent, $declarations.ToArray())
+    $script:PscFaculties[$Faculty] = $assembly
+    return $assembly
+}
+
+function Get-PscNativeEncoding {
+    # PSC's A64 encoder (PscNativeEncoding), or $null without -PscPath. The
+    # independent decoder Read-A64Instruction stays here as the oracle that
+    # checks every emitted word, whichever encoder produced it.
+    if ($null -ne $script:PscNativeEncodingType) { return $script:PscNativeEncodingType }
+    $assembly = Get-PscFaculty -Faculty 'NativeEncoding'
+    if ($null -eq $assembly) { return $null }
+    $script:PscNativeEncodingType = $assembly.GetType('PscNativeEncoding', $true)
+    return $script:PscNativeEncodingType
+}
+
 function New-PscApkArchive {
     [OutputType([byte[]])]
     param(
-        [Parameter(Mandatory)][string] $Path,
         [Parameter(Mandatory)][System.Collections.Generic.List[object]] $Entries
     )
 
-    $source = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
-    $api = & $source -Mode Api -ErrorAction Stop
-    $document = $api.OpenDocument($source)
-    $matches = $document.Query('Declaration', 'PscZipArchive', '', 2)
-    if ($matches.Count -ne 1) { throw 'The supplied PSC source needs one PscZipArchive declaration.' }
-    $scope = $matches[0].Target.Parent.Parent
-    $assembly = $api.LowerDeclarations($scope, [string[]]@('PscZipEntry', 'PscZipRecord', 'PscZipArchive'))
+    $assembly = Get-PscFaculty -Faculty 'ZipArchive'
+    if ($null -eq $assembly) { throw 'New-PscApkArchive needs -PscPath.' }
     $entryType = $assembly.GetType('PscZipEntry', $true)
     $archiveType = $assembly.GetType('PscZipArchive', $true)
     $payloads = [Array]::CreateInstance($entryType, $Entries.Count)
@@ -8064,7 +8507,7 @@ function Invoke-AssembleStep {
     }
 
     [byte[]]$apkBytes = if ($PscPath) {
-        New-PscApkArchive -Path $PscPath -Entries $entries
+        New-PscApkArchive -Entries $entries
     } else {
         New-ApkArchive -Entries $entries
     }
@@ -8167,6 +8610,22 @@ function New-SignedApk {
         [Parameter(Mandatory)][byte[]] $Apk,
         [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2] $Certificate
     )
+
+    # PSC signs when -PscPath names a PSC with the ApkSigning faculty;
+    # Test-SignedApk below stays the independent check either way.
+    $assembly = Get-PscFaculty -Faculty 'ApkSigning' -Optional
+    if ($null -ne $assembly) {
+        $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
+        if ($null -eq $key) { throw 'The signing certificate carries no RSA private key.' }
+        $signed = $assembly.GetType('PscApkSigner', $true)::Sign($Apk, $Certificate.RawData, $key)
+        return [pscustomobject]@{
+            Bytes          = [byte[]]$signed.Bytes
+            BlockSize      = $signed.BlockSize
+            Digest         = [Convert]::ToHexString($signed.Digest)
+            SignatureSize  = $signed.SignatureSize
+            DirectoryMoved = $signed.BlockSize
+        }
+    }
 
     # Locate the end of central directory record by scanning back for its
     # signature, then read the three sections the scheme digests.
@@ -8536,6 +8995,105 @@ function New-ResourceTable {
     return , $table.ToArray()
 }
 
+function ConvertTo-BinaryAxml {
+    <#
+        Android binary XML (ResourceTypes.h): RES_XML_TYPE holding the UTF-16
+        string pool, the resource map and the namespace and element chunks.
+        Strings fixes the pool and its order; a name is the index of its last
+        occurrence. Each node is a hashtable: Kind (StartNamespace,
+        EndNamespace, Start, End), Line, and Prefix and Uri, or Name and
+        Attributes. An attribute has Namespace (a uri or $null), Name, and
+        either Text (TYPE_STRING) or Type and Data. PSC's PscAxmlDocument
+        writes the document when -PscPath names a PSC with the BinaryXml
+        faculty; this serializer is the fallback.
+    #>
+    param(
+        [Parameter(Mandatory)][string[]] $Strings,
+        [AllowEmptyCollection()][uint32[]] $ResourceIds = @(),
+        [Parameter(Mandatory)][object[]] $Nodes
+    )
+
+    $assembly = Get-PscFaculty -Faculty 'BinaryXml' -Optional
+    if ($null -ne $assembly) {
+        $attributeType = $assembly.GetType('PscAxmlAttribute', $true)
+        $nodeType = $assembly.GetType('PscAxmlNode', $true)
+        $kindType = $assembly.GetType('PscAxmlNodeKind', $true)
+        $documentType = $assembly.GetType('PscAxmlDocument', $true)
+        $list = [Array]::CreateInstance($nodeType, $Nodes.Count)
+        for ($i = 0; $i -lt $Nodes.Count; $i++) {
+            $node = $Nodes[$i]
+            $converted = switch -CaseSensitive ($node['Kind']) {
+                'StartNamespace' { $nodeType::Namespace([Enum]::Parse($kindType, 'StartNamespace'), $node['Prefix'], $node['Uri'], [uint32]$node['Line']) }
+                'EndNamespace' { $nodeType::Namespace([Enum]::Parse($kindType, 'EndNamespace'), $node['Prefix'], $node['Uri'], [uint32]$node['Line']) }
+                'End' { $nodeType::End($node['Name'], [uint32]$node['Line']) }
+                'Start' {
+                    $attributes = @($node['Attributes'])
+                    $array = [Array]::CreateInstance($attributeType, $attributes.Count)
+                    for ($k = 0; $k -lt $attributes.Count; $k++) {
+                        $a = $attributes[$k]
+                        $value = if ($null -ne $a['Text']) { $attributeType::String($a['Namespace'], $a['Name'], [string]$a['Text']) }
+                                 else { $attributeType::Typed($a['Namespace'], $a['Name'], [byte]$a['Type'], [uint32]$a['Data']) }
+                        $array.SetValue($value, $k)
+                    }
+                    $nodeType::Start($node['Name'], [uint32]$node['Line'], $array)
+                }
+                default { throw "Unknown binary XML node '$($node['Kind'])'." }
+            }
+            $list.SetValue($converted, $i)
+        }
+        return , [byte[]]$documentType::Write($Strings, [uint32[]]$ResourceIds, $list)
+    }
+
+    $index = @{}
+    for ($i = 0; $i -lt $Strings.Count; $i++) { $index[$Strings[$i]] = $i }
+    $at = { param($Value) if ([string]::IsNullOrEmpty($Value)) { -1 } elseif ($index.ContainsKey($Value)) { [int]$index[$Value] } else { throw "'$Value' is not in the string pool." } }
+    $tree = [System.IO.MemoryStream]::new()
+    $w = [System.IO.BinaryWriter]::new($tree)
+    $w.Write([uint16]0x0180); $w.Write([uint16]8); $w.Write([uint32](8 + 4 * $ResourceIds.Count))
+    foreach ($id in $ResourceIds) { $w.Write([uint32]$id) }
+    foreach ($node in $Nodes) {
+        switch -CaseSensitive ($node['Kind']) {
+            { $_ -in 'StartNamespace', 'EndNamespace' } {
+                $w.Write([uint16]$(if ($_ -ceq 'StartNamespace') { 0x0100 } else { 0x0101 })); $w.Write([uint16]16); $w.Write([uint32]24)
+                $w.Write([uint32]$node['Line']); $w.Write([uint32]4294967295)
+                $w.Write([int32](& $at $node['Prefix'])); $w.Write([int32](& $at $node['Uri']))
+            }
+            'End' {
+                $w.Write([uint16]0x0103); $w.Write([uint16]16); $w.Write([uint32]24)
+                $w.Write([uint32]$node['Line']); $w.Write([uint32]4294967295)
+                $w.Write([int32]-1); $w.Write([int32](& $at $node['Name']))
+            }
+            'Start' {
+                $attributes = @($node['Attributes'])
+                $w.Write([uint16]0x0102); $w.Write([uint16]16); $w.Write([uint32](36 + 20 * $attributes.Count))
+                $w.Write([uint32]$node['Line']); $w.Write([uint32]4294967295)
+                $w.Write([int32]-1); $w.Write([int32](& $at $node['Name']))
+                $w.Write([uint16]20); $w.Write([uint16]20); $w.Write([uint16]$attributes.Count)
+                $w.Write([uint16]0); $w.Write([uint16]0); $w.Write([uint16]0)
+                foreach ($a in $attributes) {
+                    $raw = if ($null -ne $a['Text']) { & $at ([string]$a['Text']) } else { -1 }
+                    $type = if ($null -ne $a['Text']) { 0x03 } else { [byte]$a['Type'] }
+                    $data = if ($null -ne $a['Text']) { [uint32]$raw } else { [uint32]$a['Data'] }
+                    $w.Write([int32](& $at $a['Namespace'])); $w.Write([int32](& $at $a['Name'])); $w.Write([int32]$raw)
+                    $w.Write([uint16]8); $w.Write([byte]0); $w.Write([byte]$type); $w.Write([uint32]$data)
+                }
+            }
+            default { throw "Unknown binary XML node '$($node['Kind'])'." }
+        }
+    }
+    $w.Flush()
+    $body = $tree.ToArray()
+    $w.Dispose(); $tree.Dispose()
+    $pool = New-ResStringPool -Strings $Strings
+    $document = [byte[]]::new(8 + $pool.Length + $body.Length)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]0x0003), 0, $document, 0, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]8), 0, $document, 2, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$document.Length), 0, $document, 4, 4)
+    [Array]::Copy($pool, 0, $document, 8, $pool.Length)
+    [Array]::Copy($body, 0, $document, 8 + $pool.Length, $body.Length)
+    return , $document
+}
+
 function New-LauncherDrawableAxml {
     <#
         Adaptive icon or TV layer-list, sharing the pinned foreground bitmap.
@@ -8565,89 +9123,39 @@ function New-LauncherDrawableAxml {
         'layer-list',
         'item'
     )
-    $strMap = @{}
-    for ($i = 0; $i -lt $allStrings.Count; $i++) { $strMap[$allStrings[$i]] = $i }
-    function S([string]$Value) { return $strMap[$Value] }
-
-    $stringPoolChunk = New-ResStringPool -Strings $allStrings
-    $rm = [System.IO.MemoryStream]::new()
-    $w = [System.IO.BinaryWriter]::new($rm)
-    $w.Write([uint16]0x0180); $w.Write([uint16]8); $w.Write([uint32](8 + 4 * $attributeIds.Count))
-    foreach ($id in $attributeIds.Values) { $w.Write([uint32]$id) }
-    $resourceMapChunk = $rm.ToArray()
-    $w.Dispose(); $rm.Dispose()
-
-    $tree = [System.IO.MemoryStream]::new()
-    $w = [System.IO.BinaryWriter]::new($tree)
-
-    function Write-IconNamespace([uint16]$type) {
-        $w.Write($type); $w.Write([uint16]16); $w.Write([uint32]24)
-        $w.Write([uint32]1); $w.Write([uint32]4294967295)
-        $w.Write([int32](S 'android'))
-        $w.Write([int32](S 'http://schemas.android.com/apk/res/android'))
+    $nodes = [System.Collections.Generic.List[object]]::new()
+    $android = 'http://schemas.android.com/apk/res/android'
+    $item = {
+        param([string] $Name, [object[]] $Attributes, [uint32] $Line)
+        $nodes.Add(@{ Kind = 'Start'; Name = $Name; Line = $Line; Attributes = @($Attributes | ForEach-Object { @{ Namespace = $android; Name = $_.Name; Type = $_.Type; Data = $_.Data } }) })
+        $nodes.Add(@{ Kind = 'End'; Name = $Name; Line = $Line })
     }
-    function Write-IconStartElement([string]$Name, [AllowEmptyCollection()][array]$Attributes, [uint32]$Line) {
-        $w.Write([uint16]0x0102); $w.Write([uint16]16)
-        $w.Write([uint32](36 + 20 * $Attributes.Count))
-        $w.Write($Line); $w.Write([uint32]4294967295)
-        $w.Write([int32]-1); $w.Write([int32](S $Name))
-        $w.Write([uint16]20); $w.Write([uint16]20); $w.Write([uint16]$Attributes.Count)
-        $w.Write([uint16]0); $w.Write([uint16]0); $w.Write([uint16]0)
-        foreach ($attribute in $Attributes) {
-            $w.Write([int32](S 'http://schemas.android.com/apk/res/android'))
-            $w.Write([int32](S $attribute.Name))
-            $w.Write([int32]-1)
-            $w.Write([uint16]8); $w.Write([byte]0); $w.Write([byte]$attribute.Type)
-            $w.Write([uint32]$attribute.Data)
-        }
-    }
-    function Write-IconEndElement([string]$Name, [uint32]$Line) {
-        $w.Write([uint16]0x0103); $w.Write([uint16]16); $w.Write([uint32]24)
-        $w.Write($Line); $w.Write([uint32]4294967295)
-        $w.Write([int32]-1); $w.Write([int32](S $Name))
-    }
-
-    Write-IconNamespace 0x0100
+    $nodes.Add(@{ Kind = 'StartNamespace'; Prefix = 'android'; Uri = $android; Line = 1 })
     if ($Kind -eq 'TvBanner') {
         # TYPE_DIMENSION, DIP, RADIX_23p0: integer mantissa << 8 | 1
         # (ResourceTypes.h). Gravity.CENTER is 0x11 in Android's Gravity.java.
-        Write-IconStartElement 'layer-list' @() 2
-        Write-IconStartElement 'item' @(
-            [pscustomobject]@{ Name = 'height'; Type = 0x05; Data = (180 -shl 8) -bor 1 }
-            [pscustomobject]@{ Name = 'width'; Type = 0x05; Data = (320 -shl 8) -bor 1 }
-            [pscustomobject]@{ Name = 'drawable'; Type = 0x01; Data = $BackgroundResourceId }
+        $nodes.Add(@{ Kind = 'Start'; Name = 'layer-list'; Line = 2; Attributes = @() })
+        & $item 'item' @(
+            @{ Name = 'height'; Type = 0x05; Data = (180 -shl 8) -bor 1 }
+            @{ Name = 'width'; Type = 0x05; Data = (320 -shl 8) -bor 1 }
+            @{ Name = 'drawable'; Type = 0x01; Data = $BackgroundResourceId }
         ) 3
-        Write-IconEndElement 'item' 3
-        Write-IconStartElement 'item' @(
-            [pscustomobject]@{ Name = 'gravity'; Type = 0x10; Data = 0x11 }
-            [pscustomobject]@{ Name = 'height'; Type = 0x05; Data = (144 -shl 8) -bor 1 }
-            [pscustomobject]@{ Name = 'width'; Type = 0x05; Data = (144 -shl 8) -bor 1 }
-            [pscustomobject]@{ Name = 'drawable'; Type = 0x01; Data = $ForegroundResourceId }
+        & $item 'item' @(
+            @{ Name = 'gravity'; Type = 0x10; Data = 0x11 }
+            @{ Name = 'height'; Type = 0x05; Data = (144 -shl 8) -bor 1 }
+            @{ Name = 'width'; Type = 0x05; Data = (144 -shl 8) -bor 1 }
+            @{ Name = 'drawable'; Type = 0x01; Data = $ForegroundResourceId }
         ) 4
-        Write-IconEndElement 'item' 4
-        Write-IconEndElement 'layer-list' 2
+        $nodes.Add(@{ Kind = 'End'; Name = 'layer-list'; Line = 2 })
     }
     else {
-        Write-IconStartElement 'adaptive-icon' @() 2
-        Write-IconStartElement 'background' @([pscustomobject]@{ Name = 'drawable'; Type = 0x01; Data = $BackgroundResourceId }) 3
-        Write-IconEndElement 'background' 3
-        Write-IconStartElement 'foreground' @([pscustomobject]@{ Name = 'drawable'; Type = 0x01; Data = $ForegroundResourceId }) 4
-        Write-IconEndElement 'foreground' 4
-        Write-IconEndElement 'adaptive-icon' 2
+        $nodes.Add(@{ Kind = 'Start'; Name = 'adaptive-icon'; Line = 2; Attributes = @() })
+        & $item 'background' @(@{ Name = 'drawable'; Type = 0x01; Data = $BackgroundResourceId }) 3
+        & $item 'foreground' @(@{ Name = 'drawable'; Type = 0x01; Data = $ForegroundResourceId }) 4
+        $nodes.Add(@{ Kind = 'End'; Name = 'adaptive-icon'; Line = 2 })
     }
-    Write-IconNamespace 0x0101
-
-    $treeBytes = $tree.ToArray()
-    $w.Dispose(); $tree.Dispose()
-
-    $document = [System.IO.MemoryStream]::new()
-    $w = [System.IO.BinaryWriter]::new($document)
-    $size = 8 + $stringPoolChunk.Length + $resourceMapChunk.Length + $treeBytes.Length
-    $w.Write([uint16]0x0003); $w.Write([uint16]8); $w.Write([uint32]$size)
-    $w.Write($stringPoolChunk); $w.Write($resourceMapChunk); $w.Write($treeBytes)
-    $w.Flush()
-    $bytes = $document.ToArray()
-    $w.Dispose(); $document.Dispose()
+    $nodes.Add(@{ Kind = 'EndNamespace'; Prefix = 'android'; Uri = $android; Line = 1 })
+    $bytes = ConvertTo-BinaryAxml -Strings $allStrings -ResourceIds ([uint32[]]@($attributeIds.Values)) -Nodes $nodes.ToArray()
     $report = Test-BinaryAxml -Document $bytes
     $checkedIds = Assert-ManifestAttributeIds -Report $report
     if ($Kind -eq 'TvBanner') {
@@ -8768,144 +9276,16 @@ function New-BinaryAxmlManifest {
     if ($DeviceLibrary) { $otherStrings += @('uses-native-library', $DeviceLibrary) }
 
     $allStrings = $attrNames + $otherStrings
-    $strMap = @{}
-    for ($i = 0; $i -lt $allStrings.Count; $i++) {
-        $strMap[$allStrings[$i]] = $i
-    }
-
-    function S([string]$val) { return $strMap[$val] }
-
-    # 2. Build StringPool Chunk
-    $spDataMs = [System.IO.MemoryStream]::new()
-    $spDataBw = [System.IO.BinaryWriter]::new($spDataMs)
-    $strOffsets = [System.Collections.Generic.List[uint32]]::new()
-
-    foreach ($s in $allStrings) {
-        $strOffsets.Add([uint32]$spDataMs.Position)
-        $chars = [System.Text.Encoding]::Unicode.GetBytes($s)
-        $spDataBw.Write([uint16]($chars.Length / 2))
-        Write-ByteSpan -Writer $spDataBw -Bytes $chars
-        $spDataBw.Write([uint16]0)
-    }
-    $rawStrBytes = $spDataMs.ToArray()
-    $spDataBw.Dispose(); $spDataMs.Dispose()
-
-    $padLen = (4 - ($rawStrBytes.Length % 4)) % 4
-    if ($padLen -gt 0) {
-        # + on two arrays yields object[]; the cast keeps it byte[].
-        $rawStrBytes = [byte[]]($rawStrBytes + [byte[]]::new($padLen))
-    }
-
-    $strPoolHdrSize = 28
-    $offsetTableSize = $allStrings.Count * 4
-    $stringsStart = $strPoolHdrSize + $offsetTableSize
-    $strPoolTotalSize = $stringsStart + $rawStrBytes.Length
-
-    $spMs = [System.IO.MemoryStream]::new()
-    $spBw = [System.IO.BinaryWriter]::new($spMs)
-    $spBw.Write([uint16]0x0001)
-    $spBw.Write([uint16]$strPoolHdrSize)
-    $spBw.Write([uint32]$strPoolTotalSize)
-    $spBw.Write([uint32]$allStrings.Count)
-    $spBw.Write([uint32]0)
-    $spBw.Write([uint32]0)
-    $spBw.Write([uint32]$stringsStart)
-    $spBw.Write([uint32]0)
-    foreach ($off in $strOffsets) { $spBw.Write([uint32]$off) }
-    Write-ByteSpan -Writer $spBw -Bytes $rawStrBytes
-    $stringPoolChunk = $spMs.ToArray()
-    $spBw.Dispose(); $spMs.Dispose()
-
-    # 3. Build ResourceMap Chunk
-    $rmMs = [System.IO.MemoryStream]::new()
-    $rmBw = [System.IO.BinaryWriter]::new($rmMs)
-    $rmTotalSize = 8 + ($resIds.Count * 4)
-    $rmBw.Write([uint16]0x0180)
-    $rmBw.Write([uint16]8)
-    $rmBw.Write([uint32]$rmTotalSize)
-    foreach ($rid in $resIds) { $rmBw.Write([uint32]$rid) }
-    $resourceMapChunk = $rmMs.ToArray()
-    $rmBw.Dispose(); $rmMs.Dispose()
-
-    # 4. Build XML Tree Elements
-    $xmlMs = [System.IO.MemoryStream]::new()
-    $xmlBw = [System.IO.BinaryWriter]::new($xmlMs)
-
-    function Write-StartNs([string]$prefix, [string]$uri, [int]$line) {
-        $xmlBw.Write([uint16]0x0100)
-        $xmlBw.Write([uint16]16)
-        $xmlBw.Write([uint32]24)
-        $xmlBw.Write([uint32]$line)
-        $xmlBw.Write([uint32]4294967295)
-        $xmlBw.Write([int32](S $prefix))
-        $xmlBw.Write([int32](S $uri))
-    }
-
-    function Write-EndNs([string]$prefix, [string]$uri, [int]$line) {
-        $xmlBw.Write([uint16]0x0101)
-        $xmlBw.Write([uint16]16)
-        $xmlBw.Write([uint32]24)
-        $xmlBw.Write([uint32]$line)
-        $xmlBw.Write([uint32]4294967295)
-        $xmlBw.Write([int32](S $prefix))
-        $xmlBw.Write([int32](S $uri))
-    }
-
-    function Write-StartElem([string]$name, [array]$attrs, [int]$line) {
-        $attrSize = 20
-        $attrCount = $attrs.Count
-        $totalChunkSize = 36 + ($attrCount * $attrSize)
-        $xmlBw.Write([uint16]0x0102)
-        $xmlBw.Write([uint16]16)
-        $xmlBw.Write([uint32]$totalChunkSize)
-        $xmlBw.Write([uint32]$line)
-        $xmlBw.Write([uint32]4294967295)
-        $xmlBw.Write([int32]-1)
-        $xmlBw.Write([int32](S $name))
-        $xmlBw.Write([uint16]0x0014)
-        $xmlBw.Write([uint16]0x0014)
-        $xmlBw.Write([uint16]$attrCount)
-        $xmlBw.Write([uint16]0)
-        $xmlBw.Write([uint16]0)
-        $xmlBw.Write([uint16]0)
-
-        foreach ($at in $attrs) {
-            $nsIdx = if ($at.HasNs) { S 'http://schemas.android.com/apk/res/android' } else { -1 }
-            $nameIdx = S $at.Name
-            $xmlBw.Write([int32]$nsIdx)
-            $xmlBw.Write([int32]$nameIdx)
-            $xmlBw.Write([int32]$at.RawVal)
-            $xmlBw.Write([uint16]8)
-            $xmlBw.Write([byte]0)
-            $xmlBw.Write([byte]$at.DataType)
-            $xmlBw.Write([uint32]$at.Data)
-        }
-    }
-
-    function Write-EndElem([string]$name, [int]$line) {
-        $xmlBw.Write([uint16]0x0103)
-        $xmlBw.Write([uint16]16)
-        $xmlBw.Write([uint32]24)
-        $xmlBw.Write([uint32]$line)
-        $xmlBw.Write([uint32]4294967295)
-        $xmlBw.Write([int32]-1)
-        $xmlBw.Write([int32](S $name))
-    }
-
-    function Attr-Ref([string]$name, [uint32]$resVal) {
-        [PSCustomObject]@{ HasNs = $true; Name = $name; RawVal = -1; DataType = 0x01; Data = $resVal }
-    }
-    function Attr-String([string]$name, [string]$strVal, [bool]$hasNs = $true) {
-        $sIdx = S $strVal
-        [PSCustomObject]@{ HasNs = $hasNs; Name = $name; RawVal = $sIdx; DataType = 0x03; Data = [uint32]$sIdx }
-    }
-    function Attr-IntDec([string]$name, [int]$intVal, [bool]$hasNs = $true) {
-        [PSCustomObject]@{ HasNs = $hasNs; Name = $name; RawVal = -1; DataType = 0x10; Data = [uint32]$intVal }
-    }
-    function Attr-Bool([string]$name, [bool]$boolVal) {
-        $bData = if ($boolVal) { [uint32]4294967295 } else { [uint32]0 }
-        [PSCustomObject]@{ HasNs = $true; Name = $name; RawVal = -1; DataType = 0x12; Data = $bData }
-    }
+    $android = 'http://schemas.android.com/apk/res/android'
+    $nodes = [System.Collections.Generic.List[object]]::new()
+    function Write-StartNs([string]$prefix, [string]$uri, [int]$line) { $nodes.Add(@{ Kind = 'StartNamespace'; Prefix = $prefix; Uri = $uri; Line = $line }) }
+    function Write-EndNs([string]$prefix, [string]$uri, [int]$line) { $nodes.Add(@{ Kind = 'EndNamespace'; Prefix = $prefix; Uri = $uri; Line = $line }) }
+    function Write-StartElem([string]$name, [array]$attrs, [int]$line) { $nodes.Add(@{ Kind = 'Start'; Name = $name; Line = $line; Attributes = @($attrs) }) }
+    function Write-EndElem([string]$name, [int]$line) { $nodes.Add(@{ Kind = 'End'; Name = $name; Line = $line }) }
+    function Attr-Ref([string]$name, [uint32]$resVal) { @{ Namespace = $android; Name = $name; Type = 0x01; Data = $resVal } }
+    function Attr-String([string]$name, [string]$strVal, [bool]$hasNs = $true) { @{ Namespace = $(if ($hasNs) { $android } else { $null }); Name = $name; Text = $strVal } }
+    function Attr-IntDec([string]$name, [int]$intVal, [bool]$hasNs = $true) { @{ Namespace = $(if ($hasNs) { $android } else { $null }); Name = $name; Type = 0x10; Data = [uint32]$intVal } }
+    function Attr-Bool([string]$name, [bool]$boolVal) { @{ Namespace = $android; Name = $name; Type = 0x12; Data = $(if ($boolVal) { [uint32]4294967295 } else { [uint32]0 }) } }
 
     Write-StartNs 'android' 'http://schemas.android.com/apk/res/android' 8
 
@@ -9023,22 +9403,7 @@ function New-BinaryAxmlManifest {
     Write-EndElem 'manifest' 8
     Write-EndNs 'android' 'http://schemas.android.com/apk/res/android' 8
 
-    $xmlTreeBytes = $xmlMs.ToArray()
-    $xmlBw.Dispose(); $xmlMs.Dispose()
-
-    $totalFileSize = 8 + $stringPoolChunk.Length + $resourceMapChunk.Length + $xmlTreeBytes.Length
-    $docMs = [System.IO.MemoryStream]::new()
-    $docBw = [System.IO.BinaryWriter]::new($docMs)
-    $docBw.Write([uint16]0x0003)
-    $docBw.Write([uint16]8)
-    $docBw.Write([uint32]$totalFileSize)
-    Write-ByteSpan -Writer $docBw -Bytes $stringPoolChunk
-    Write-ByteSpan -Writer $docBw -Bytes $resourceMapChunk
-    Write-ByteSpan -Writer $docBw -Bytes $xmlTreeBytes
-    $docBytes = $docMs.ToArray()
-    $docBw.Dispose(); $docMs.Dispose()
-
-    return ,$docBytes
+    return , (ConvertTo-BinaryAxml -Strings $allStrings -ResourceIds ([uint32[]]$resIds) -Nodes $nodes.ToArray())
 }
 
 function Get-ResourceChunkConstants {

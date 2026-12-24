@@ -1,7 +1,7 @@
 using module ./Console.psm1
-using module ./Workspace.psm1
+using module ./Shell.psm1
 
-class ConsoleTab : WorkspaceTab {
+class ConsoleTab : ShellTab {
     [ConsoleModel] $Model
     [hashtable] $Session
     [string] $ProfileMarker
@@ -11,7 +11,7 @@ class ConsoleTab : WorkspaceTab {
     [void] Close() { Close-ConsoleSession $this.Session }
 }
 
-class CanvasTab : WorkspaceTab {
+class CanvasTab : ShellTab {
     [hashtable] $App
     [string] $Failure
     [void] Close() {
@@ -107,9 +107,9 @@ function Invoke-SurfaceRequest($State) {
             switch -CaseSensitive ($kind) {
                 'full' { $State.Full=$true; Request-WindowDraw }
                 'settings' { Switch-ConsoleTab 4 }
-                'workspace' { Show-WorkspaceTabs }
-                'keyboard' { Show-WorkspaceKeyboard }
-                'hide' { Hide-WorkspaceKeyboard }
+                'workspace' { Show-ShellTabs }
+                'keyboard' { Show-ShellKeyboard }
+                'hide' { Hide-ShellKeyboard }
                 'paste' { $app.Answer.Invoke('insert',(Get-AndroidClipboard)) }
                 'copy' { Set-AndroidClipboard -Text $text; $app.Answer.Invoke('copied','') }
                 'device' { $app.Answer.Invoke('device',"App build: $($app.Labels.Method.Module.ModuleVersionId)`n$(Get-AndroidDeviceSummary)") }
@@ -141,7 +141,7 @@ function Invoke-SurfaceRequest($State) {
         catch { $app.Answer.Invoke('failed',$_.Exception.GetBaseException().Message) }
     }
 }
-function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
+function Open-SurfaceTab([ShellTabs] $Tabs,$Session) {
     if (!$Session) { $Session=$Tabs.Surface }
     $session=$Session
     if (!$session) { throw 'No packaged surface application' }
@@ -209,7 +209,7 @@ function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
     }
 }
 
-class TerminalTab : WorkspaceTab {
+class TerminalTab : ShellTab {
     [string] $ProfileId
     [ConsoleModel] $Model
     [hashtable] $Pty
@@ -217,7 +217,7 @@ class TerminalTab : WorkspaceTab {
     [void] Close() { Stop-PwshPty $this.Pty }
 }
 
-function Receive-ConsoleTabs([ConsoleTabs] $Tabs) {
+function Receive-ShellTabs([ShellTabs] $Tabs) {
     $pending = $false
     foreach ($tab in $Tabs.Items) {
         if ($tab -isnot [ConsoleTab] -or -not $tab.Busy()) { continue }
@@ -234,13 +234,13 @@ function Receive-ConsoleTabs([ConsoleTabs] $Tabs) {
     return $pending
 }
 
-function New-ConsoleTabs([string] $Directory) {
-    if ($Directory) { return [ConsoleTabs]::Open($Directory) }
-    return [ConsoleTabs]::new()
+function New-ShellTabs([string] $Directory) {
+    if ($Directory) { return [ShellTabs]::Open($Directory) }
+    return [ShellTabs]::new()
 }
 
 function Add-TerminalTab {
-    param([ConsoleTabs] $Tabs, [string] $Name, [string[]] $ArgumentList = @())
+    param([ShellTabs] $Tabs, [string] $Name, [string[]] $ArgumentList = @())
     $tab = [TerminalTab]::new()
     $tab.Caption = $Name
     $tab.ProfileId = "pty/$Name"
@@ -251,8 +251,24 @@ function Add-TerminalTab {
     catch { $tab.Close(); throw }
 }
 
+# An app that declares a Settings function in its script gets its saved values when it opens, and the
+# Settings page draws the same contract. The script returns that function as Settings, closed over its state.
+function Initialize-AppSettings([hashtable] $App, [IO.FileInfo] $Script) {
+    if ($App['Settings'] -isnot [scriptblock] -or !(Get-Command Get-ShellSettings -ErrorAction Ignore)) { return }
+    $owner = $Script.Name.Substring(0,$Script.Name.IndexOf('.'))
+    $contract = Get-ShellSettings $Script.FullName $owner
+    if (!$contract) { return }
+    $App.Contract = $contract
+    if (!$global:Profiles) { return }
+    $values = Get-ShellSettingValues $global:Profiles $contract
+    if ($contract.Invocation($values) -cne 'Settings') {
+        $arguments = ConvertTo-ShellSettingArguments $contract $values
+        $null = & $App.Settings @arguments
+    }
+}
+
 function Add-ConsoleTab {
-    param([ConsoleTabs] $Tabs, [hashtable] $Options = @{}, [string] $ProfilePath, [IO.FileInfo] $Script)
+    param([ShellTabs] $Tabs, [hashtable] $Options = @{}, [string] $ProfilePath, [IO.FileInfo] $Script)
     if ($Script) {
         $Script.Refresh()
         if (!$Script.Exists -or $Script.LinkTarget -or $Script.Directory.LinkTarget -or $Script.Extension -cne '.ps1') {
@@ -276,6 +292,7 @@ function Add-ConsoleTab {
             throw 'Canvas app Close handler must be a scriptblock.'
         }
         if ($view.App.Caption -is [scriptblock]) { $view.Caption = & $view.App.Caption $view.App.State }
+        Initialize-AppSettings $view.App $Script
         $Tabs.Add($view)
         return
     }
@@ -335,8 +352,8 @@ function New-ConsoleSession {
                 [void]$import.Invoke()
                 if ($import.Streams.Error.Count) { throw $import.Streams.Error[0] }
             }
-            $shell=Join-Path $PSScriptRoot 'ShellFunctions.ps1'
-            if (![IO.File]::Exists($shell)) { $shell=Join-Path $PSScriptRoot '../scripts/console/ShellFunctions.ps1' }
+            $shell=Join-Path $PSScriptRoot 'ConsoleFunctions.ps1'
+            if (![IO.File]::Exists($shell)) { $shell=Join-Path $PSScriptRoot '../scripts/console/ConsoleFunctions.ps1' }
             if ([IO.File]::Exists($shell)) {
                 $import.Commands.Clear()
                 [void]$import.AddCommand($shell,$false)
@@ -385,13 +402,21 @@ function Invoke-ConsoleSessionCompletion {
 }
 
 function Start-ConsoleSubmission {
-    param($Session, [string] $Text, [string] $ProfilePath, [int] $Width)
+    param($Session, [string] $Text, [string] $ProfilePath, [int] $Width, [hashtable] $ProfileSettings, [string] $StartupCommand)
     if ($Session.Closing) { throw 'The console session is closed.' }
     if ($Session.Invocation) { throw 'A console command is already running.' }
     Initialize-ConsoleWorker $Session
     $pipeline = [powershell]::Create($Session.Runspace)
     try {
-        if ($ProfilePath) {
+        if ($ProfilePath -and ($ProfileSettings -or $StartupCommand)) {
+            # The profile, then its own Settings function with the saved values, then its -Command. The command is
+            # PowerShell source, parsed by PowerShell as typed, so its quoting and argument boundaries stay as written.
+            # All three run in the session's global scope and share one formatted output, like the profile alone.
+            # The script runs in global scope, so its own three variables are removed again when it ends.
+            [void]$pipeline.AddScript('param($ShellProfilePath,$ShellProfileValues,$ShellProfileCommand) try { . $ShellProfilePath; if ($ShellProfileValues) { Settings @ShellProfileValues }; if ($ShellProfileCommand) { . ([scriptblock]::Create($ShellProfileCommand)) } } finally { Remove-Variable ShellProfilePath,ShellProfileValues,ShellProfileCommand -ErrorAction Ignore }', $false).
+                AddArgument($ProfilePath).AddArgument($ProfileSettings).AddArgument($StartupCommand)
+        }
+        elseif ($ProfilePath) {
             [void]$pipeline.AddCommand($ProfilePath, $false)
         }
         else {
@@ -468,5 +493,5 @@ function Receive-ConsoleSubmission {
     $true
 }
 
-Export-ModuleMember -Function Open-SurfaceTab, Invoke-SurfaceRequest, Update-BackgroundSurface, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
+Export-ModuleMember -Function Open-SurfaceTab, Invoke-SurfaceRequest, Update-BackgroundSurface, New-ShellTabs, Receive-ShellTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
     Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission

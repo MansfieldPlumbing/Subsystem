@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot/../modules/Console.psm1"
 Import-Module "$PSScriptRoot/../modules/ConsoleSession.psm1"
+Import-Module "$PSScriptRoot/../modules/ShellProfiles.psm1"
 $source = Join-Path $PSScriptRoot '../scripts/console/Start-Console.ps1'
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source,[ref]$null,[ref]$errors)
@@ -47,22 +48,25 @@ function Get-SystemBarInsets([switch]$Keyboard) { @{Bottom=([int]$Keyboard.IsPre
 function Join-AndroidDeadKey { 'é' }
 function Send-PwshPty($Pty,$Text) { $Pty.Input += $Text }
 foreach ($statement in $ast.EndBlock.Statements) {
-    if ($statement.Extent.Text -match '^(Register-InputHandler |Register-LooperTimer |function global:(Show-WorkspaceKeyboard|Hide-WorkspaceKeyboard|Open-AppMenu) )') {
+    if ($statement.Extent.Text -match '^(Register-InputHandler |Register-LooperTimer |function global:(Show-ShellKeyboard|Hide-ShellKeyboard|Open-AppMenu) )') {
         . ([scriptblock]::Create($statement.Extent.Text.Replace('function global:','function ')))
     }
 }
-$global:ConsoleTabs = New-ConsoleTabs
+$global:ShellTabs = New-ShellTabs
 $global:G = @{}
-$global:WorkspaceTools = @('codex')
+$global:ProfileTools = @('codex')
+# Packaged tools reach the new-tab menu as profiles named pty/<tool>.
+$profileRoot = [IO.Directory]::CreateTempSubdirectory('shell-input-')
+$global:Profiles = Get-ShellProfiles $profileRoot.FullName 'legacy' $global:ProfileTools
 try {
-    Add-ConsoleTab $global:ConsoleTabs
-    $tab = $global:ConsoleTabs.Active
+    Add-ConsoleTab $global:ShellTabs
+    $tab = $global:ShellTabs.Active
     $model = $tab.Model
     Open-AppMenu
-    if ($global:AppMenu.Files[0] -ne 'codex') { throw 'Packaged tool missing.' }
+    if (@($global:AppMenu.New | Where-Object { $_.Data -ceq 'pty/codex' }).Count -ne 1) { throw 'Packaged tool missing.' }
     $global:AppMenu = $null
-    $global:ConsoleTabs.Settings.Ime = $true
-    Show-WorkspaceKeyboard
+    $global:ShellTabs.Settings.Ime = $true
+    Show-ShellKeyboard
     $script:change = @{Text='ni'; Composing=$true}
     & $callbacks.Editor
     if ($model.GetEditorText() -or $model.Composition -cne 'ni') { throw 'Preedit entered the command' }
@@ -72,7 +76,7 @@ try {
     $script:change = @{Text=''; Delete=$true}
     & $callbacks.Editor
     if ($model.GetEditorText() -cne '你') { throw 'Delete split a scalar' }
-    Hide-WorkspaceKeyboard
+    Hide-ShellKeyboard
     $null = & $callbacks.Input @{Type='key'; Action=0; Unicode=-2147483468; KeyCode=75}
     $null = & $callbacks.Input @{Type='key'; Action=0; Unicode=101; KeyCode=33}
     if ($model.GetEditorText() -cne '你é' -or $tab.Session.Runspace) { throw 'Dead-key or worker regression' }
@@ -84,8 +88,9 @@ try {
         if ($tab.Pty.Input -cne "`e[B") { throw 'Down arrow did not reach terminal' }
     }
     finally { $tab.Session.Invocation = $null }
-    'PASS workspace IME staging, Unicode commit, deletion, dead key, deferred worker and terminal routing'
+    'PASS shell IME staging, Unicode commit, deletion, dead key, deferred worker and terminal routing'
 }
 finally {
-    foreach ($tab in $global:ConsoleTabs.Items) { $tab.Close() }
+    foreach ($tab in $global:ShellTabs.Items) { $tab.Close() }
+    $profileRoot.Delete($true)
 }

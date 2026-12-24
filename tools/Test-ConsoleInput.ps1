@@ -9,7 +9,7 @@ if ($errors) { throw $errors[0] }
 function Register-InputHandler($Handle) { $script:inputHandler=$Handle }
 function Request-WindowDraw {}
 function Stop-LooperTimer {}
-function Hide-WorkspaceKeyboard {}
+function Hide-ShellKeyboard {}
 function Add-CanvasText {}
 function Add-CanvasRoundRect {}
 function Add-CanvasCircle {}
@@ -22,14 +22,14 @@ function Measure-CanvasText($text,$Size) { return $text.Length*$Size*0.56 }
 function Send-PwshPty($Pty,$Text) { $Pty.Log += $Text }
 foreach ($statement in $ast.EndBlock.Statements) {
     if (($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-WorkspaceSettings',
+        $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-ShellSettings','global:Sync-AppSettingsPage','global:Set-AppSetting',
         'global:Invoke-SettingsAction','global:Get-SettingsHit','global:Move-SettingsViewport','global:Open-AppMenu','global:Show-AppMenu','global:Invoke-AppMenuInput') -or $statement.Extent.Text.StartsWith('Register-InputHandler ')) {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
 $global:G=@{}
-$global:ConsoleTabs=New-ConsoleTabs
-$tabs=$global:ConsoleTabs
+$global:ShellTabs=New-ShellTabs
+$tabs=$global:ShellTabs
 $global:ConsoleLayout=@{Left=0;Top=100}
 function Arrange-Bar {
     $tabs.Arrange(1200,100)
@@ -47,10 +47,10 @@ Add-ConsoleTab $tabs
 $b=$tabs.Active
 Arrange-Bar
 $global:ConsoleLayout=@{Left=0;Top=100;Width=700;Height=850;Unit=100}
-$global:WorkspaceTools=@('codex','pwsh-stdio','test','more','extra')
-Import-Module "$PSScriptRoot/../modules/WorkspaceProfiles.psm1"
+$global:ProfileTools=@('codex','pwsh-stdio','test','more','extra')
+Import-Module "$PSScriptRoot/../modules/ShellProfiles.psm1"
 $profileDir=[IO.Directory]::CreateTempSubdirectory('profile-input-')
-$global:Profiles=Get-WorkspaceProfiles $profileDir.FullName 'legacy' $global:WorkspaceTools
+$global:Profiles=Get-ShellProfiles $profileDir.FullName 'legacy' $global:ProfileTools
 Key 44 0x1001
 Show-AppMenu 1
 if (!$global:AppMenu.Paged) { throw 'Missing pagination' }
@@ -91,7 +91,7 @@ if ($tabs.Items.Count -ne 2) { throw 'Command completion turned stop into close'
 Key 55 0x1000
 Arrange-Bar
 foreach ($width in 700,1600) {
-    Show-WorkspaceSettings 1 0 100 $width 800 100
+    Show-ShellSettings 1 0 100 $width 800 100
     foreach ($region in $global:SettingsLayout) {
         if ($region.X -lt 0 -or $region.R -gt $width -or $region.B -gt 900) { throw 'Settings bounds' }
         if ((Get-SettingsHit (($region.X+$region.R)/2) (($region.Y+$region.B)/2)) -ne $region.Command) { throw 'Unreachable card' }
@@ -102,25 +102,26 @@ foreach ($width in 700,1600) {
     Touch 0 ($hit.X+10) ($hit.Y+10)
     Touch 1 ($hit.X+10) ($hit.Y+10)
     if ($tabs.Settings.Category -ne 1) { throw 'Category activation' }
-    Show-WorkspaceSettings 1 0 100 $width 800 100
+    Show-ShellSettings 1 0 100 $width 800 100
     $toggle=$global:SettingsLayout.Where({$_.Command -eq 3})[0]
     Touch 0 ($toggle.X+10) ($toggle.Y+10)
     Touch 3 ($toggle.X+10) ($toggle.Y+10)
     if (!$tabs.Settings.Haptics) { throw 'Cancelled settings tap applied' }
     Key 22 0
-    Show-WorkspaceSettings 1 0 100 $width 800 100
+    Show-ShellSettings 1 0 100 $width 800 100
     if ($tabs.Settings.Category -ne 2 -or 12 -notin $global:SettingsLayout.Command) { throw 'Missing tab controls' }
     Key 22 0
-    Show-WorkspaceSettings 1 0 100 $width 800 100
+    Show-ShellSettings 1 0 100 $width 800 100
     Invoke-SettingsAction 32
-    Show-WorkspaceSettings 1 0 100 $width 800 100
-    if ($global:SettingsViewport.Choices.Count -ne 17) { throw 'Palette options' }
+    Show-ShellSettings 1 0 100 $width 800 100
+    # Inherit, then every color scheme, Campbell (vivid yellow) included.
+    if ($global:SettingsViewport.Choices.Count -ne 18) { throw 'Palette options' }
     Invoke-SettingsAction 201
     if ((Get-ProfileChoice $global:Profiles PowerShell Schemes) -ne 'Dimidium') { throw 'Default scheme' }
     Key 22 0
 }
 $profileDir.Delete($true)
-Show-WorkspaceSettings 1 0 100 700 800 100
+Show-ShellSettings 1 0 100 700 800 100
 $viewport=$global:SettingsViewport
 if ($viewport.Limit -le 0) { throw 'Settings shrank to fit' }
 $zoom=$tabs.Settings.Zoom
@@ -128,18 +129,25 @@ Touch 0 640 510
 Touch 2 640 290
 Touch 1 640 290
 if ($viewport.Offset -le 0 -or $tabs.Settings.Zoom -ne $zoom) { throw 'Drag activated a setting' }
-Show-WorkspaceSettings 1 0 100 700 800 100
+Show-ShellSettings 1 0 100 700 800 100
 if ((Get-SettingsHit 50 145) -ne -1) { throw 'Settings title must be inert' }
 Move-SettingsViewport 10000
-Show-WorkspaceSettings 1 0 100 700 800 100
-if ($viewport.Offset -ne $viewport.Limit -or 33 -notin $global:SettingsLayout.Command) { throw 'Unreachable last card' }
+Show-ShellSettings 1 0 100 700 800 100
+if ($viewport.Offset -ne $viewport.Limit) { throw 'Settings did not scroll to the end' }
+# The color preview, 10.3 units tall, fills the end of the last page, so the
+# last choice card sits just above it: start that page and find the card there.
+Move-SettingsViewport ($viewport.Anchors[3] - $viewport.Offset)
+Show-ShellSettings 1 0 100 700 800 100
+if (33 -notin $global:SettingsLayout.Command) { throw 'Unreachable last card' }
+Move-SettingsViewport 10000
+Show-ShellSettings 1 0 100 700 800 100
 foreach ($hit in $global:SettingsLayout) {
     if ($hit.Command -lt 100 -and $hit.Command -ne 10 -and ($hit.Y -lt $viewport.Top -or $hit.B -gt $viewport.End)) { throw 'Unclipped hit region' }
 }
 # Wheel up from the bottom and clamp at the beginning.
 $null=& $inputHandler @{Type='motion';Action=8;X=600;Y=600;Pointers=1;VScroll=100}
 if ($viewport.Offset -ne 0) { throw 'Wheel scroll' }
-Show-WorkspaceSettings 1 0 100 700 800 100
+Show-ShellSettings 1 0 100 700 800 100
 Touch 0 50 145
 Touch 1 50 145
 if ($tabs.Active -ne $tabs.Settings) { throw 'Unexpected title navigation' }
@@ -163,7 +171,7 @@ Touch 0 60 850; Touch 1 160 850
 Touch 0 760 850; Touch 3 760 850
 Touch 0 910 850; Touch 1 910 850
 function Switch-ConsoleKeyboard { $script:toggles++ }
-function Show-WorkspaceKeyboard { throw 'Unexpected keyboard' }
+function Show-ShellKeyboard { throw 'Unexpected keyboard' }
 $script:toggles=0
 Touch 0 100 300; Touch 1 100 300
 Touch 0 860 850; Touch 1 860 850

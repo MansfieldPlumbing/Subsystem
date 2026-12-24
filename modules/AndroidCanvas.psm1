@@ -551,7 +551,7 @@ function Initialize-AndroidCanvas {
 }
 
 function Initialize-CanvasBridge([IntPtr] $PaintClass,[int] $Flags) {
-    $assembly = [Reflection.Assembly]::Load('Pwsh.Workspace')
+    $assembly = [Reflection.Assembly]::Load('Pwsh.Shell')
     $type = $assembly.GetType('AndroidCanvasBridge',$false)
     if (!$type) { return }
     $bridge = [Activator]::CreateInstance($type)
@@ -1530,7 +1530,7 @@ function Join-AndroidDeadKey([int] $Accent, [int] $Scalar) {
     return [char]::ConvertFromUtf32($Accent) + [char]::ConvertFromUtf32($Scalar)
 }
 
-# A real EditText supplies Android's InputConnection. The workspace still
+# A real EditText supplies Android's InputConnection. The shell still
 # paints the editor. Keep preedit out of the command and PTY until committed.
 function Open-AndroidEditor {
     if (!$script:EditorIds.ContainsKey('Edit')) {

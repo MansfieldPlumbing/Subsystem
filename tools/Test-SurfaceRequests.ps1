@@ -6,12 +6,12 @@ $global:wants=[Collections.Generic.Queue[string]]::new()
 function global:Move-CanvasOrigin {}
 function global:Add-CanvasPixels($Canvas,$Buffer,$Pixels,$Side,$Scale,$Height) { $global:shown="$Side x $Height at $Scale" }
 function global:Switch-ConsoleTab($Action) { $global:log.Add("tab $Action") }
-function global:Show-WorkspaceTabs { $global:log.Add('tabs') }
+function global:Show-ShellTabs { $global:log.Add('tabs') }
 function global:Write-AndroidLog {}
 function global:Remove-CanvasPixels {}
 function global:Request-WindowDraw { $global:log.Add('draw') }
-function global:Show-WorkspaceKeyboard { $global:log.Add('keyboard') }
-function global:Hide-WorkspaceKeyboard { $global:log.Add('hide') }
+function global:Show-ShellKeyboard { $global:log.Add('keyboard') }
+function global:Hide-ShellKeyboard { $global:log.Add('hide') }
 function global:Get-AndroidClipboard { "pasted`ntext" }
 function global:Set-AndroidClipboard { param($Text) $global:log.Add("clipboard=$Text") }
 function global:Get-AndroidDeviceSummary { 'Phone: Test' }
@@ -23,7 +23,7 @@ function Assert-Log([string] $Expected) {
     if ($actual -cne $Expected) { throw "Expected $Expected, got $actual" }
     $global:log.Clear()
 }
-$tabs=New-ConsoleTabs
+$tabs=New-ShellTabs
 $type=$tabs.GetType().Assembly.GetType('SurfaceSession',$true)
 $session=[Activator]::CreateInstance($type)
 $session.Labels=[Func[string[]]] { , [string[]]@('Request test') }

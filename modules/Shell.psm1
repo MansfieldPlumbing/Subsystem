@@ -1,4 +1,4 @@
-class WorkspaceTab {
+class ShellTab {
     [int] $Id
     [string] $Caption
     [bool] $Attention
@@ -24,9 +24,16 @@ class SettingCard {
     }
 }
 
-class SettingsTab : WorkspaceTab {
+class SettingsTab : ShellTab {
     [string[]] $Pages = @('Appearance','Input','Tabs','Profiles')
     [SettingCard[]] $Cards
+    # The app open in the tab Settings was reached from shows its own settings as a last page, drawn from
+    # the Settings function in its script. Commands 300 and up are its settings, in declared order.
+    [string] $AppName
+    [string[]] $AppLabels = [string[]]@()
+    [bool[]] $AppOn = [bool[]]@()
+    hidden [string[]] $BasePages = @('Appearance','Input','Tabs','Profiles')
+    hidden [SettingCard[]] $BaseCards
     [int[]] $Accents = @(0xff60cdff,0xffb9a1ff,0xff6ee7b7,0xffffb86b)
     [string[]] $AccentNames = @('Sky','Iris','Mint','Amber')
     [int] $ColorIndex
@@ -44,9 +51,9 @@ class SettingsTab : WorkspaceTab {
     [string] $Path
     [string] $Warning
 
-    # Shared with Show-WorkspaceSettings. Keep card order, actions and
+    # Shared with Show-ShellSettings. Keep card order, actions and
     # colors together across the Canvas and pre-runspace presentations.
-    [string[]] $Labels = @('Text size','Syntax highlighting','Scroll boundary sound','Touch vibration','IME composition')
+    [string[]] $Labels = @('Text size','Syntax highlighting','Scroll boundary sound','Touch vibration','Edit text before sending')
     [string[]] $Sections = @('Appearance','Feedback')
     [int] $CardColor = 0xff303030
     [int] $PageColor = 0xff202020
@@ -54,7 +61,38 @@ class SettingsTab : WorkspaceTab {
     [int] $LabelColor = 0xfff5f5f5
     [int] $HintColor = 0xffbbbbbf
 
+    [void] ShowApp([string] $Name, [string[]] $Kinds, [string[]] $Titles, [string[]] $Hints, [string[]] $Values, [bool[]] $On) {
+        $this.AppName = $Name
+        $this.AppLabels = $Values
+        $this.AppOn = $On
+        $named = [string[]]::new($this.BasePages.Length + 1)
+        [Array]::Copy($this.BasePages, $named, $this.BasePages.Length)
+        $named[$this.BasePages.Length] = $Name
+        $this.Pages = $named
+        $list = [Collections.Generic.List[SettingCard]]::new($this.BaseCards)
+        for ($i = 0; $i -lt $Kinds.Length; $i++) {
+            $list.Add([SettingCard]::new($this.BasePages.Length, 300 + $i, $Kinds[$i], $Titles[$i], $Hints[$i]))
+        }
+        $this.Cards = $list.ToArray()
+    }
+
+    [void] HideApp() {
+        $this.AppName = ''
+        $this.AppLabels = [string[]]@()
+        $this.AppOn = [bool[]]@()
+        $this.Pages = $this.BasePages
+        $this.Cards = $this.BaseCards
+        if ($this.Category -ge $this.Pages.Length) { $this.Category = 0 }
+    }
+
+    [string] AppLabel([int] $Command) {
+        $at = $Command % 100
+        if ($at -lt $this.AppLabels.Length) { return $this.AppLabels[$at] }
+        return ''
+    }
+
     [bool] Enabled([int] $Row) {
+        if ($Row -ge 300 -and $Row -lt 300 + $this.AppOn.Length) { return $this.AppOn[$Row - 300] }
         if ($Row -eq 1) { return $this.Highlight }
         if ($Row -eq 2) { return $this.Sound }
         if ($Row -eq 3) { return $this.Haptics }
@@ -79,7 +117,7 @@ class SettingsTab : WorkspaceTab {
         $this.Caption = 'Settings'
         $this.Cards = [SettingCard[]]@(
             [SettingCard]::new(0,6,'Zoom',$this.Labels[0],'Tap the value to reset'),
-            [SettingCard]::new(2,20,'Palette','Interface accent','Tabs and controls'),
+            [SettingCard]::new(2,20,'Palette','Accent color','Tabs and controls'),
             [SettingCard]::new(0,1,'Toggle',$this.Labels[1],'Color PowerShell commands'),
             [SettingCard]::new(1,4,'Toggle',$this.Labels[4],'Compose text before sending'),
             [SettingCard]::new(1,3,'Toggle',$this.Labels[3],'Feedback for gestures'),
@@ -88,9 +126,10 @@ class SettingsTab : WorkspaceTab {
             [SettingCard]::new(2,12,'Toggle','Insert after current tab','Keep related sessions together'),
             [SettingCard]::new(2,13,'Toggle','Activity indicators','Mark completed background jobs'),
             [SettingCard]::new(3,30,'Choice','Default profile','New tab and startup'),
-            [SettingCard]::new(3,31,'Choice','Edit profile','Defaults apply to all'),
+            [SettingCard]::new(3,31,'Choice','Colors for','Every profile'),
             [SettingCard]::new(3,32,'Choice','Color scheme','Terminal palette'),
             [SettingCard]::new(3,33,'Choice','Syntax theme','PowerShell tokens'))
+        $this.BaseCards = $this.Cards
     }
 
     [void] Load([string] $File) {
@@ -100,7 +139,7 @@ class SettingsTab : WorkspaceTab {
             $bytes = [IO.File]::ReadAllBytes($File)
             $legacy = $bytes.Length -eq 5 -and $bytes[0] -eq 1
             $v3 = $bytes.Length -eq 10 -and $bytes[0] -eq 3
-            if ($v3 -and ($bytes[6] -ge $this.Accents.Length -or $bytes[7] -gt 1 -or $bytes[8] -gt 1 -or $bytes[9] -gt 1)) { throw 'Invalid workspace options' }
+            if ($v3 -and ($bytes[6] -ge $this.Accents.Length -or $bytes[7] -gt 1 -or $bytes[8] -gt 1 -or $bytes[9] -gt 1)) { throw 'Invalid shell options' }
             $current = ($v3 -or ($bytes.Length -eq 6 -and $bytes[0] -eq 2)) -and $bytes[5] -le 1
             if ((!$legacy -and !$current) -or $bytes[1] -lt 60 -or $bytes[1] -gt 180 -or
                 $bytes[2] -gt 1 -or $bytes[3] -gt 1 -or $bytes[4] -gt 1) { throw 'Invalid preferences' }
@@ -157,8 +196,8 @@ class SettingsTab : WorkspaceTab {
 }
 
 class TabStrip {
-    [Collections.Generic.List[WorkspaceTab]] $Items = [Collections.Generic.List[WorkspaceTab]]::new()
-    [WorkspaceTab] $Active
+    [Collections.Generic.List[ShellTab]] $Items = [Collections.Generic.List[ShellTab]]::new()
+    [ShellTab] $Active
     hidden [int] $ReturnId
     hidden [int] $NextId = 1
     [int] $First
@@ -167,7 +206,15 @@ class TabStrip {
     [float] $Button
     [float] $Start
 
-    [void] Add([WorkspaceTab] $Tab) {
+    # The tab Settings was opened from, if it is still open.
+    [ShellTab] ReturnTab() {
+        foreach ($candidate in $this.Items) {
+            if ($candidate.Id -eq $this.ReturnId) { return $candidate }
+        }
+        return $null
+    }
+
+    [void] Add([ShellTab] $Tab) {
         if ($this.Items.Contains($Tab)) { throw 'Tab already open.' }
         $Tab.Id = $this.NextId++
         if ($this.InsertAdjacent() -and $null -ne $this.Active) {
@@ -177,7 +224,7 @@ class TabStrip {
         $this.Select($Tab)
     }
 
-    [void] Select([WorkspaceTab] $Tab) {
+    [void] Select([ShellTab] $Tab) {
         if (!$this.Items.Contains($Tab)) { throw 'Tab is not open.' }
         if ($Tab -is [SettingsTab] -and $null -ne $this.Active -and $this.Active -ne $Tab) {
             $this.ReturnId = $this.Active.Id
@@ -215,7 +262,7 @@ class TabStrip {
         $this.Width = [Math]::Min(4.2*$this.Button, ($Available-$this.Button-2*$this.Start)/$this.Visible)
     }
 
-    [WorkspaceTab] Hit([float] $X) {
+    [ShellTab] Hit([float] $X) {
         $i = [int][Math]::Floor(($X-$this.Start)/$this.Width)
         if ($i -lt 0 -or $i -ge $this.Visible) { return $null }
         return $this.Items[$this.First+$i]
@@ -268,7 +315,7 @@ class TabStrip {
 
 }
 
-class ConsoleTabs : TabStrip {
+class ShellTabs : TabStrip {
     # Optional typed SurfaceSession from the pre-runspace presenter. Kept
     # opaque here so the plain console build can omit the graphics types.
     [object] $Surface
@@ -307,10 +354,14 @@ class ConsoleTabs : TabStrip {
         return $size * ($ratio * $ratio)
     }
 
-    static [ConsoleTabs] Open([string] $Directory) {
-        $workspace = [ConsoleTabs]::new()
-        $workspace.Settings.Load([IO.Path]::Combine($Directory,'workspace.prefs'))
-        return $workspace
+    static [ShellTabs] Open([string] $Directory) {
+        $shell = [ShellTabs]::new()
+        # Builds before the Shell rename saved these as workspace.prefs.
+        $prefs = [IO.Path]::Combine($Directory,'shell.prefs')
+        $earlier = [IO.Path]::Combine($Directory,'workspace.prefs')
+        if (![IO.File]::Exists($prefs) -and [IO.File]::Exists($earlier)) { [IO.File]::Copy($earlier,$prefs) }
+        $shell.Settings.Load($prefs)
+        return $shell
     }
 
     [bool] Layout([int] $WidthPx, [int] $HeightPx, [int] $Left, [int] $Top, [int] $Right, [int] $Bottom) {
@@ -536,7 +587,7 @@ class SurfaceSession {
 # Compiled entry for the optional Settings-first launch. The owning activity
 # supplies typed calls to the platform JNI table. Only Dialog is a global ref.
 class AndroidSettings {
-    [ConsoleTabs] $Workspace
+    [ShellTabs] $Shell
     [IntPtr] $Activity
     [IntPtr] $Window
     [IntPtr] $Queue
@@ -581,7 +632,7 @@ class AndroidSettings {
         $this.Activity = $NativeActivity
         $this.Env = [Runtime.InteropServices.Marshal]::ReadIntPtr($NativeActivity,16)
         $this.Peer = [Runtime.InteropServices.Marshal]::ReadIntPtr($NativeActivity,24)
-        $this.Workspace = [ConsoleTabs]$Initial
+        $this.Shell = [ShellTabs]$Initial
         [AndroidSettings]::Current = $this
         # An app that asks its tab for things opens there at once. This page
         # has no sound and cannot answer it.
@@ -599,13 +650,13 @@ class AndroidSettings {
 
     # Hands the activity and the app to the console.
     [void] OpenConsole([bool] $SelectApp) {
-        $this.Workspace.SelectSurface = $SelectApp
-        $this.Report('WORKSPACE requested PowerShell')
-        $this.Workspace.Surface = $this.App
+        $this.Shell.SelectSurface = $SelectApp
+        $this.Report('SHELL requested PowerShell')
+        $this.Shell.Surface = $this.App
         $this.Dismiss()
         $table = [Runtime.InteropServices.Marshal]::ReadIntPtr($this.Activity)
         [Runtime.InteropServices.Marshal]::WriteIntPtr($table,40,[IntPtr]::Zero)
-        try { [void]$this.Launch.Invoke($this.Activity,$this.Workspace) }
+        try { [void]$this.Launch.Invoke($this.Activity,$this.Shell) }
         finally { [AndroidSettings]::Current = $null }
     }
 
@@ -625,7 +676,7 @@ class AndroidSettings {
             elseif ($Slot -eq 5) {
                 [AndroidSettings]::Current = $null
                 $panel.Dismiss()
-                $panel.Report('WORKSPACE Settings destroyed')
+                $panel.Report('SHELL Settings destroyed')
             }
         }
         catch { $panel.Log.Invoke('Settings lifecycle failed') }
@@ -660,7 +711,7 @@ class AndroidSettings {
                 else { $panel.Show() }
             }
             elseif ($command -eq 8 -or $command -eq 26 -or $command -eq 27) {
-                $panel.Workspace.Settings.FullPage = $command -eq 27
+                $panel.Shell.Settings.FullPage = $command -eq 27
                 $panel.OpenConsole($command -eq 26)
             }
             elseif ($command -eq 9) {
@@ -668,10 +719,10 @@ class AndroidSettings {
                 $panel.Set($panel.Peer,'finish','()V',[IntPtr]::Zero)
             }
             else {
-                $panel.Workspace.Settings.Change($command)
+                $panel.Shell.Settings.Change($command)
                 if ($command -le 4) { $panel.SwitchStyle($View,$command) }
                 $panel.Title()
-                $panel.Report('WORKSPACE Settings changed')
+                $panel.Report('SHELL Settings changed')
             }
         }
         catch { $panel.Log.Invoke('Settings click failed ' + $_.Exception.Message) }
@@ -1048,7 +1099,7 @@ class AndroidSettings {
         $this.AttachImage($body)
         $this.Deck = [ControlDeck]::new()
         $layoutKey = $this.App.Frame.Method.Module.ModuleVersionId.ToString()
-        $this.Deck.Open($this.Workspace.Settings.Path+'.'+$layoutKey+'.controls',$count)
+        $this.Deck.Open($this.Shell.Settings.Path+'.'+$layoutKey+'.controls',$count)
         $this.Deck.Unit = [int]($this.LineHeight*1.7)
         $reserve = $this.Widget('android/view/View')
         $room = [int]([Math]::Ceiling($count/3.0)*$this.Deck.Unit*1.25)
@@ -1068,11 +1119,11 @@ class AndroidSettings {
             $this.AddRow($list,25,'Show controls',$false)
         }
         $this.AddRow($list,26,'Open in tab',$false)
-        $this.AddRow($list,21,'Workspace',$false)
+        $this.AddRow($list,21,'Shell',$false)
         $this.Set($scroll,'addView','(Landroid/view/View;)V',$list)
         $this.Set($dialogRef,'setContentView','(Landroid/view/View;)V',$scroll)
         $this.Dialog = $this.Keep($dialogRef)
-        $this.Label($this.Dialog,'setTitle','Pwsh workspace')
+        $this.Label($this.Dialog,'setTitle','Pwsh shell')
         $this.Set($dialogRef,'show','()V',[IntPtr]::Zero)
         $this.Expand($dialogRef)
         $this.RequestFrame()
@@ -1222,7 +1273,7 @@ class AndroidSettings {
     [void] SwitchStyle([IntPtr] $View,[int] $Id) {
         # The console's 0.86 x 0.44 track, using Android's switch input
         # and accessibility semantics. Reuse the same state palette.
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         $unit = $this.LineHeight * 1.54
         $height = [int]($unit * 0.44)
         $trackRef = $this.Shape($prefs.Track($Id),[float]$height,[int]($unit * 0.86),$height)
@@ -1238,7 +1289,7 @@ class AndroidSettings {
         $win = $this.CallObjectMethodA.Invoke($this.Env,$DialogRef,$method,[IntPtr]::Zero)
         $this.Check('getWindow')
         if ($win -eq [IntPtr]::Zero) { throw 'No dialog window' }
-        $bg = $this.Shape($this.Workspace.Settings.PageColor,0.0,0,0)
+        $bg = $this.Shape($this.Shell.Settings.PageColor,0.0,0,0)
         $this.Set($win,'setBackgroundDrawable','(Landroid/graphics/drawable/Drawable;)V',$bg)
         $this.Pair($win,'setLayout',-1,-1)
     }
@@ -1250,7 +1301,7 @@ class AndroidSettings {
         $this.Set($view,'setId','(I)V',[IntPtr]::new($Id))
         $this.SizeText($view,$Sp)
         $this.Label($view,'setText',$Text)
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         if ($Id -eq 10) {
             $cl = $this.GetObjectClass.Invoke($this.Env,$view)
             $this.Check('TextView')
@@ -1282,7 +1333,7 @@ class AndroidSettings {
         $view = $this.Widget($kind)
         $this.Label($view,'setText',$Text)
         $this.Set($view,'setId','(I)V',[IntPtr]::new($Id))
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         $this.SizeText($view,15.0)
         $this.Background($view,$prefs.CardColor)
         $this.Set($view,'setTextColor','(I)V',[IntPtr]::new($prefs.LabelColor))
@@ -1317,7 +1368,7 @@ class AndroidSettings {
     }
 
     [void] Show() {
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         $dialogRef = $this.Widget('android/app/Dialog')
         $this.Set($dialogRef,'setCancelable','(Z)V',[IntPtr]::Zero)
         $scroll = $this.Widget('android/widget/ScrollView')
@@ -1357,11 +1408,11 @@ class AndroidSettings {
         $this.Title()
         $this.Set($dialogRef,'show','()V',[IntPtr]::Zero)
         $this.Expand($dialogRef)
-        $this.Report('WORKSPACE Settings ready')
+        $this.Report('SHELL Settings ready')
     }
 
     [void] Title() {
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         $text = 'Settings   ' + $prefs.Zoom.ToString() + '%'
         if ($prefs.Warning) { $text = $prefs.Warning }
         $this.Label($this.Dialog,'setTitle',$text)
@@ -1666,7 +1717,7 @@ class SurfaceSettingsScene {
     [bool] $Drag
     [bool] $Capture
     hidden [int[]] $CardCounts = [int[]]::new(4)
-    hidden [string[]] $NavIcons = @('◐','⌨','▤','◎')
+    hidden [string[]] $NavIcons = @('◐','⌨','▤','◎','▣')
     hidden [string[]] $ZoomLabels = @('−','100%','+')
     hidden [int] $CachedZoom = 100
 
@@ -1703,13 +1754,18 @@ class SurfaceSettingsScene {
         }
         $optCount = 0
         if ($null -ne $OptionLabels) { $optCount = $OptionLabels.Length }
+        $openPage = -1
+        for ($ci = 0; $ci -lt $cards.Length; $ci++) {
+            if ($this.Expanded -ne 0 -and $cards[$ci].Command -eq $this.Expanded) { $openPage = $cards[$ci].Page }
+        }
 
         $extent = 0.0
         for ($group = 0; $group -lt $pageCount; $group++) {
             $this.Anchors[$group] = $extent
             $extent += $u * (1.20 + 1.42 * $this.CardCounts[$group])
             if ($group -eq 0) { $extent += 1.65 * $u }
-            if ($group -eq 3) { $extent += (10.3 + $optCount) * $u }
+            if ($group -eq 3) { $extent += 10.3 * $u }
+            if ($group -eq $openPage) { $extent += $optCount * $u }
         }
         $this.Limit = [Math]::Max(0.0, $extent + 0.6 * $u - ($clipEnd - $clipTop))
         $this.Offset = [Math]::Clamp($this.Offset, 0.0, $this.Limit)
@@ -1743,7 +1799,7 @@ class SurfaceSettingsScene {
                 $this.DrawList.RoundRect([float]$nx, [float]$ny, [float]$nr, [float]$nb, [float](0.12 * $u), $this.Theme.NavSelectedBg)
                 $this.DrawList.RoundRect([float]$nx, [float]($ny + 0.22 * $u), [float]($nx + 0.065 * $u), [float]($ny + 0.68 * $u), [float](0.032 * $u), $accent)
             }
-            $this.DrawList.Text($this.NavIcons[$i], [float]($nx + 0.26 * $u), [float]($ny + 0.61 * $u), [float](0.42 * $u), $fg, $Font)
+            $this.DrawList.Text($this.NavIcons[[Math]::Min($i, $this.NavIcons.Length - 1)], [float]($nx + 0.26 * $u), [float]($ny + 0.61 * $u), [float](0.42 * $u), $fg, $Font)
             if ($wide) {
                 $this.DrawList.Text($pages[$i], [float]($nx + 1.05 * $u), [float]($ny + 0.56 * $u), [float](0.315 * $u), $fg, $Font)
             }
@@ -1840,7 +1896,8 @@ class SurfaceSettingsScene {
                     if ($visible) {
                         $label = ''
                         $idx = $id - 30
-                        if ($null -ne $ChoiceLabels -and $idx -ge 0 -and $idx -lt $ChoiceLabels.Length) {
+                        if ($id -ge 300) { $label = $Settings.AppLabel($id) }
+                        elseif ($null -ne $ChoiceLabels -and $idx -ge 0 -and $idx -lt $ChoiceLabels.Length) {
                             $label = $ChoiceLabels[$idx]
                         }
                         $a = $right - 3.91 * $u
@@ -1849,6 +1906,46 @@ class SurfaceSettingsScene {
                         $fs = [float]([Math]::Min(0.29, 5.3 / $len) * $u)
                         $this.DrawList.Text($label, [float]($a + 0.14 * $u), [float]($y + 0.76 * $u), $fs, $fg, $Font)
                         $this.DrawList.Text('⌄', [float]($right - 0.6 * $u), [float]($y + 0.73 * $u), [float](0.31 * $u), $hint, $Font)
+                    }
+                    $this.RecordBodyHit('card:' + $id.ToString(), $x, $y, $right, $bottom, $id, $focus, $clipTop, $clipEnd, $u, $accent)
+                }
+                elseif ($kind -ceq 'Step') {
+                    # A number the app declares: minus, the value (tap to reset), plus.
+                    $step = $card.Command
+                    for ($i = 0; $i -lt 3; $i++) {
+                        $a = $right - (3 - $i) * 1.04 * $u - 0.11 * $u
+                        $r = $a + 1.04 * $u
+                        $stepText = '−'
+                        if ($i -eq 1) { $stepText = $Settings.AppLabel($step) }
+                        if ($i -eq 2) { $stepText = '+' }
+                        if ($visible) {
+                            $this.DrawList.RoundRect([float]$a, [float]($y + 0.23 * $u), [float]($a + 0.98 * $u), [float]($bottom - 0.23 * $u), [float](0.09 * $u), $this.Theme.ControlBg)
+                            $sz = [float](0.41 * $u)
+                            $off = 0.35 * $u
+                            if ($i -eq 1) { $sz = [float]([Math]::Min(0.28, 2.6 / [Math]::Max(1, $stepText.Length)) * $u); $off = 0.16 * $u }
+                            $this.DrawList.Text($stepText, [float]($a + $off), [float]($y + 0.77 * $u), $sz, $fg, $Font)
+                        }
+                        # 600 and up lower the value, 700 and up raise it.
+                        $cmd = $step
+                        if ($i -eq 0) { $cmd = $step + 300 }
+                        if ($i -eq 2) { $cmd = $step + 400 }
+                        $this.RecordBodyHit('card:' + $cmd.ToString(), $a, $y, $r, $bottom, $cmd, $focus, $clipTop, $clipEnd, $u, $accent)
+                    }
+                }
+                elseif ($kind -ceq 'Value') {
+                    # Text, a path or a color: shown here, set with Set-ShellSetting.
+                    $id = $card.Command
+                    if ($visible) {
+                        $label = $Settings.AppLabel($id)
+                        $a = $right - 3.91 * $u
+                        $this.DrawList.RoundRect([float]$a, [float]($y + 0.22 * $u), [float]($right - 0.15 * $u), [float]($bottom - 0.22 * $u), [float](0.11 * $u), $this.Theme.ControlBg)
+                        if ($label.Length -eq 7 -and $label.StartsWith('#', [StringComparison]::Ordinal)) {
+                            $swatch = -16777216 -bor [Convert]::ToInt32($label.Substring(1), 16)
+                            $this.DrawList.RoundRect([float]($right - 0.78 * $u), [float]($y + 0.38 * $u), [float]($right - 0.31 * $u), [float]($bottom - 0.38 * $u), [float](0.06 * $u), $swatch)
+                        }
+                        $len = [Math]::Max(1, $label.Length)
+                        $fs = [float]([Math]::Min(0.29, 5.3 / $len) * $u)
+                        $this.DrawList.Text($label, [float]($a + 0.14 * $u), [float]($y + 0.76 * $u), $fs, $fg, $Font)
                     }
                     $this.RecordBodyHit('card:' + $id.ToString(), $x, $y, $right, $bottom, $id, $focus, $clipTop, $clipEnd, $u, $accent)
                 }
