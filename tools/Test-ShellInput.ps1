@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot/../modules/Console.psm1"
 Import-Module "$PSScriptRoot/../modules/ConsoleSession.psm1"
+Import-Module "$PSScriptRoot/../modules/ShellProfiles.psm1"
 $source = Join-Path $PSScriptRoot '../scripts/console/Start-Console.ps1'
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source,[ref]$null,[ref]$errors)
@@ -54,12 +55,15 @@ foreach ($statement in $ast.EndBlock.Statements) {
 $global:ShellTabs = New-ShellTabs
 $global:G = @{}
 $global:ProfileTools = @('codex')
+# Packaged tools reach the new-tab menu as profiles named pty/<tool>.
+$profileRoot = [IO.Directory]::CreateTempSubdirectory('shell-input-')
+$global:Profiles = Get-ShellProfiles $profileRoot.FullName 'legacy' $global:ProfileTools
 try {
     Add-ConsoleTab $global:ShellTabs
     $tab = $global:ShellTabs.Active
     $model = $tab.Model
     Open-AppMenu
-    if ($global:AppMenu.Files[0] -ne 'codex') { throw 'Packaged tool missing.' }
+    if (@($global:AppMenu.New | Where-Object { $_.Data -ceq 'pty/codex' }).Count -ne 1) { throw 'Packaged tool missing.' }
     $global:AppMenu = $null
     $global:ShellTabs.Settings.Ime = $true
     Show-ShellKeyboard
@@ -88,4 +92,5 @@ try {
 }
 finally {
     foreach ($tab in $global:ShellTabs.Items) { $tab.Close() }
+    $profileRoot.Delete($true)
 }
