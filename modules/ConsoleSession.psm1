@@ -160,6 +160,22 @@ function Add-TerminalTab {
     catch { $tab.Close(); throw }
 }
 
+# An app that declares a Settings function in its script gets its saved values when it opens, and the
+# Settings page draws the same contract. The script returns that function as Settings, closed over its state.
+function Initialize-AppSettings([hashtable] $App, [IO.FileInfo] $Script) {
+    if ($App['Settings'] -isnot [scriptblock] -or !(Get-Command Get-ShellSettings -ErrorAction Ignore)) { return }
+    $owner = $Script.Name.Substring(0,$Script.Name.IndexOf('.'))
+    $contract = Get-ShellSettings $Script.FullName $owner
+    if (!$contract) { return }
+    $App.Contract = $contract
+    if (!$global:Profiles) { return }
+    $values = Get-ShellSettingValues $global:Profiles $contract
+    if ($contract.Invocation($values) -cne 'Settings') {
+        $arguments = ConvertTo-ShellSettingArguments $contract $values
+        $null = & $App.Settings @arguments
+    }
+}
+
 function Add-ConsoleTab {
     param([ShellTabs] $Tabs, [hashtable] $Options = @{}, [string] $ProfilePath, [IO.FileInfo] $Script)
     if ($Script) {
@@ -185,6 +201,7 @@ function Add-ConsoleTab {
             throw 'Canvas app Close handler must be a scriptblock.'
         }
         if ($view.App.Caption -is [scriptblock]) { $view.Caption = & $view.App.Caption $view.App.State }
+        Initialize-AppSettings $view.App $Script
         $Tabs.Add($view)
         return
     }

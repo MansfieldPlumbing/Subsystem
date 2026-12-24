@@ -191,7 +191,7 @@ try {
         $fnDefs[$short] = $fn.Extent.Text
     }
 
-    foreach ($name in 'ConvertTo-CanvasColor', 'Show-ShellSettings', 'Get-SettingsHit', 'Move-SettingsViewport', 'Invoke-SettingsAction') {
+    foreach ($name in 'ConvertTo-CanvasColor', 'Sync-AppSettingsPage', 'Set-AppSetting', 'Show-ShellSettings', 'Get-SettingsHit', 'Move-SettingsViewport', 'Invoke-SettingsAction') {
         if (-not $fnDefs.ContainsKey($name)) { throw "Missing function $name in Start-Console.ps1" }
         . ([scriptblock]::Create($fnDefs[$name]))
     }

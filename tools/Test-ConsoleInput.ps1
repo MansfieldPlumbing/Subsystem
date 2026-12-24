@@ -22,7 +22,7 @@ function Measure-CanvasText($text,$Size) { return $text.Length*$Size*0.56 }
 function Send-PwshPty($Pty,$Text) { $Pty.Log += $Text }
 foreach ($statement in $ast.EndBlock.Statements) {
     if (($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-ShellSettings',
+        $statement.Name -in 'global:Switch-ConsoleTab','global:Update-TabFocus','global:Show-ShellSettings','global:Sync-AppSettingsPage','global:Set-AppSetting',
         'global:Invoke-SettingsAction','global:Get-SettingsHit','global:Move-SettingsViewport','global:Open-AppMenu','global:Show-AppMenu','global:Invoke-AppMenuInput') -or $statement.Extent.Text.StartsWith('Register-InputHandler ')) {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
