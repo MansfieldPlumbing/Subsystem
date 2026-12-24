@@ -703,6 +703,7 @@ $script:LibSourceManifest = $null
 $script:PscApi = $null
 $script:PscDocument = $null
 $script:PscFaculties = $null
+$script:PscSharedDrift = $null
 $script:PscNativeEncodingType = $null
 
 function Get-LibFileBytes {
@@ -2918,11 +2919,53 @@ function New-PscAndroidInteropImage {
     return ,$image.Bytes
 }
 
-function New-PscModuleImage {
-    param([string] $Compiler, [string] $Directory, [string] $Name, [string] $Source, [string[]] $Classes)
+function Get-PscSharedModuleSource {
+    # A module's parse with each class that one of PSC's faculties also
+    # declares taken from PSC, so PSC is the one source for what both carry.
+    # The module keeps its own copy for builds without PSC. Copies that differ
+    # are named in $script:PscSharedDrift, never silently dropped.
+    param([string] $Compiler, [string] $Source, [string[]] $Faculties)
     $errors = $null
     $scope = [Management.Automation.Language.Parser]::ParseFile($Source,[ref]$null,[ref]$errors)
     if ($errors) { throw $errors[0] }
+    if (-not $Compiler) { return $scope }
+    if ($null -eq $script:PscDocument) {
+        $script:PscApi = & $Compiler -Mode Api -ErrorAction Stop
+        $script:PscDocument = $script:PscApi.OpenDocument($Compiler)
+    }
+    if ($null -eq $script:PscSharedDrift) { $script:PscSharedDrift = [Collections.Generic.List[string]]::new() }
+    $local = @{}
+    foreach ($statement in $scope.EndBlock.Statements) {
+        if ($statement -is [Management.Automation.Language.TypeDefinitionAst]) { $local[$statement.Name] = $statement }
+    }
+    $edits = [Collections.Generic.List[object]]::new()
+    foreach ($faculty in $Faculties) {
+        $unit = @($script:PscApi.FacultyUnits | Where-Object { $_.Name -ceq $faculty })
+        if ($unit.Count -ne 1) { continue }
+        foreach ($name in $unit[0].Declarations) {
+            if (-not $local.ContainsKey($name)) { throw "PSC's $faculty faculty declares $name, which $([IO.Path]::GetFileName($Source)) lacks." }
+            $theirs = @($script:PscDocument.Query('Declaration',$name,'',8) | Where-Object {
+                $_.Target -is [Management.Automation.Language.TypeDefinitionAst] -and $_.Target.Name -ceq $name })
+            if ($theirs.Count -ne 1) { throw "The supplied PSC source needs one $name class." }
+            $text = $theirs[0].Target.Extent.Text
+            if ($text.Replace("`r`n","`n") -cne $local[$name].Extent.Text.Replace("`r`n","`n")) { $script:PscSharedDrift.Add("$name ($faculty)") }
+            $edits.Add([pscustomobject]@{ Start=$local[$name].Extent.StartOffset; End=$local[$name].Extent.EndOffset; Text=$text })
+        }
+    }
+    if ($edits.Count -eq 0) { return $scope }
+    $merged = $scope.Extent.Text
+    foreach ($edit in @($edits | Sort-Object Start -Descending)) {
+        $merged = $merged.Remove($edit.Start,$edit.End-$edit.Start).Insert($edit.Start,$edit.Text)
+    }
+    $scope = [Management.Automation.Language.Parser]::ParseInput($merged,$Source,[ref]$null,[ref]$errors)
+    if ($errors) { throw $errors[0] }
+    return $scope
+}
+
+function New-PscModuleImage {
+    param([string] $Compiler, [string] $Directory, [string] $Name, [string] $Source, [string[]] $Classes,
+          [string[]] $Faculties = @())
+    $scope = Get-PscSharedModuleSource $Compiler $Source $Faculties
     $image = New-PscDeclarationImage $Compiler $Directory $Name $scope $Classes
     # Remove exactly the lowered top-level declarations from the packaged
     # script, using the same parser-owned extents passed to the compiler.
@@ -3040,11 +3083,16 @@ function New-PscWorkspaceImages {
     $classes = @('WorkspaceTab','SettingCard','SettingsTab','TabStrip','ConsoleTabs','SurfaceSession',
         'SurfaceTheme','SurfaceHitNode','SurfaceHitTree','SurfaceDrawList','SurfaceSettingsScene','AndroidCanvasBridge')
     if ($SettingsFirst) { $classes += 'ControlDeck','AndroidSettings' }
+    # The hit tree, draw list, canvas bridge and terminal parser are PSC's
+    # Surface, AndroidSurface and Terminal faculties when PSC has them.
     $workspace = New-PscModuleImage $Compiler $Directory 'Pwsh.Workspace' `
-        (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') $classes
+        (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') $classes @('Surface','AndroidSurface')
     $terminal = New-PscModuleImage $Compiler $Directory 'Pwsh.Terminal' `
         (Join-Path $script:RepositoryRoot 'modules/Console.psm1') @(
-            'ConsoleStyle','ConsoleCells','ConsoleWidth','ConsoleActionKind','ConsoleAction','ConsoleParser','ConsoleSgr')
+            'ConsoleStyle','ConsoleCells','ConsoleWidth','ConsoleActionKind','ConsoleAction','ConsoleParser','ConsoleSgr') @('Terminal')
+    if ($script:PscSharedDrift -and $script:PscSharedDrift.Count) {
+        Write-Host "  Using PSC's copy of: $($script:PscSharedDrift -join ', ') (the module's copy differs)."
+    }
     $type = $workspace.Assembly.GetType('ConsoleTabs',$true)
     if (!$type.GetMethod('Open',[type[]]@([string])).IsStatic) { throw 'Missing workspace entry.' }
     # The first workspace exposed an older compiler returning the new value
