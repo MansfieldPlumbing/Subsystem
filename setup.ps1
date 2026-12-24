@@ -4513,6 +4513,167 @@ function New-PscElfPayloadLibrary {
     }
 }
 
+function New-PscElfCodeLibrary {
+    <#
+        The same library New-ElfCodeLibrary writes, linked by PSC's
+        PscElfCodeLibrary.Link. Each function is encoded here at offsets from
+        its own start: branches to its labels are final, and every step that
+        reaches an import slot or a data label leaves a placeholder that PSC
+        completes once it has laid the image out. Data labels become hidden
+        exports, so the dynamic symbols stay the functions alone. Returns the
+        same record as New-ElfCodeLibrary, with the addresses PSC chose, or
+        $null without -PscPath or for an instruction set PSC cannot complete.
+    #>
+    param(
+        [Parameter(Mandatory)][string] $Soname,
+        [Parameter(Mandatory)][string[]] $Needed,
+        [Parameter(Mandatory)][System.Collections.IDictionary] $Functions,
+        [System.Collections.IDictionary] $Data = @{},
+        [System.Collections.IDictionary] $WritableData = @{},
+        [switch] $NoDelete,
+        [int] $PageSize = 16384,
+        [string] $InstructionSet = ''
+    )
+
+    $isa = if ($InstructionSet) { Get-InstructionSet -Isa $InstructionSet } else { Get-InstructionSet }
+    if ($isa.Id -notin 'A64', 'X64') { return $null }
+    $assembly = Get-PscFaculty -Faculty 'ElfEncoding'
+    if ($null -eq $assembly) { return $null }
+    $exportType = $assembly.GetType('PscElfExport', $true)
+    $importType = $assembly.GetType('PscElfImport', $true)
+    $fixupType = $assembly.GetType('PscElfFixup', $true)
+    $kindType = $assembly.GetType('PscElfFixupKind', $true)
+    $slotType = $assembly.GetType('PscElfPointerSlot', $true)
+    $libraryType = $assembly.GetType('PscElfCodeLibrary', $true)
+    $elf = Get-ElfConstants
+
+    $imports = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in $Functions.PSBase.Keys) {
+        foreach ($step in $Functions[$name]) {
+            if ($step['Import'] -and -not $imports.Contains($step['Import'])) { $imports.Add($step['Import']) }
+        }
+    }
+    $importObject = [ordered]@{}
+    foreach ($name in $imports) { $importObject[$name] = $importType::Create($name) }
+
+    # Data first, so fixups and pointer slots can name it.
+    $exportObject = [ordered]@{}
+    foreach ($label in $Data.PSBase.Keys) {
+        $export = $exportType::CreateData($label, [byte[]]$Data[$label]); $export.Hidden = $true
+        $exportObject[$label] = $export
+    }
+    foreach ($label in $WritableData.PSBase.Keys) {
+        if ($exportObject.Contains($label)) { throw "Data label '$label' is defined twice." }
+        $entry = $WritableData[$label]
+        [byte[]] $bytes = if ($entry -is [System.Collections.IDictionary]) { $entry.Bytes } else { $entry }
+        $export = $exportType::CreateWritable($label, $bytes); $export.Hidden = $true
+        $exportObject[$label] = $export
+    }
+    $exports = @($Functions.PSBase.Keys)
+    foreach ($name in $exports) {
+        if ($exportObject.Contains($name)) { throw "'$name' is both a function and a data label." }
+        $exportObject[$name] = $exportType::Create($name, [byte[]]@(0))
+    }
+    foreach ($label in $WritableData.PSBase.Keys) {
+        $entry = $WritableData[$label]
+        if ($entry -isnot [System.Collections.IDictionary]) { continue }
+        $pointers = @($entry.Pointers)
+        $slots = [Array]::CreateInstance($slotType, $pointers.Count)
+        for ($i = 0; $i -lt $pointers.Count; $i++) {
+            if (-not $exportObject.Contains($pointers[$i].Target)) { throw "Writable '$label' points at undefined label '$($pointers[$i].Target)'." }
+            $slots.SetValue($slotType::Create([int]$pointers[$i].At, $exportObject[$pointers[$i].Target]), $i)
+        }
+        $exportObject[$label].Slots = $slots
+    }
+
+    $localLabels = @{}
+    foreach ($name in $exports) {
+        $localLabels[$name] = @{}
+        $size = 0
+        foreach ($step in $Functions[$name]) {
+            if ($step.Op -eq 'label') {
+                if ($localLabels[$name].ContainsKey($step.Name)) { throw "$name defines label '$($step.Name)' twice." }
+                $localLabels[$name][$step.Name] = $size
+            }
+            $size += & $isa.Length -Step $step
+        }
+        $code = [System.Collections.Generic.List[byte]]::new()
+        $fixups = [System.Collections.Generic.List[object]]::new()
+        [long]$pc = 0
+        foreach ($step in $Functions[$name]) {
+            $length = & $isa.Length -Step $step
+            $reach = $null
+            if ($step['Import']) { $reach = $importObject[$step['Import']] }
+            elseif ($step['Data']) {
+                if (-not $exportObject.Contains($step['Data'])) { throw "$name refers to undefined data '$($step['Data'])'." }
+                $reach = $exportObject[$step['Data']]
+            }
+            if ($null -ne $reach) {
+                if ($isa.Id -eq 'X64') {
+                    $kind = 'X64Rip32'; $at = $pc + $length - 4; $target = $pc + $length
+                } else {
+                    $kind = switch ($step.Op) {
+                        'adr-data' { 'A64Adr' }
+                        'lea-data' { 'A64PageAdd' }
+                        'load32-data' { 'A64PageLoad32' }
+                        { $_ -in 'tail', 'call-import', 'call-data', 'load64-data', 'load-got' } { 'A64PageLoad' }
+                        default { throw "No PSC fixup for A64 step '$($step.Op)'." }
+                    }
+                    $at = $pc; $target = if ($kind -eq 'A64Adr') { $pc } else { $pc -band -4096 }
+                }
+                $value = [Enum]::Parse($kindType, $kind)
+                $fixup = if ($step['Import']) { $fixupType::ToImport([int]$at, $value, $reach) } else { $fixupType::ToExport([int]$at, $value, $reach) }
+                $fixups.Add($fixup)
+            } elseif ($step['Label']) {
+                if (-not $localLabels[$name].ContainsKey($step['Label'])) { throw "$name branches to undefined label '$($step['Label'])'." }
+                $target = $localLabels[$name][$step['Label']]
+            } else { $target = 0 }
+            $bytes = [byte[]]@(& $isa.Encode -Step $step -Pc $pc -Target $target)
+            if ($bytes.Length -ne $length) { throw "$($isa.Name) step '$($step.Op)' encoded to $($bytes.Length) bytes, expected $length." }
+            $code.AddRange($bytes)
+            $pc += $length
+        }
+        $exportObject[$name].Code = $code.ToArray()
+        $list = [Array]::CreateInstance($fixupType, $fixups.Count)
+        for ($i = 0; $i -lt $fixups.Count; $i++) { $list.SetValue($fixups[$i], $i) }
+        $exportObject[$name].Fixups = $list
+    }
+
+    $names = @($exportObject.PSBase.Keys)
+    $exportArray = [Array]::CreateInstance($exportType, $names.Count)
+    for ($i = 0; $i -lt $names.Count; $i++) { $exportArray.SetValue($exportObject[$names[$i]], $i) }
+    $importArray = [Array]::CreateInstance($importType, $imports.Count)
+    for ($i = 0; $i -lt $imports.Count; $i++) { $importArray.SetValue($importObject[$imports[$i]], $i) }
+    [uint64]$flags1 = if ($NoDelete) { [uint64]$elf['DF_1_NODELETE'] } else { 0 }
+    $linked = $libraryType::Link([int]$script:Target.ElfClass, [uint16]$elf[$script:Target.Machine], [uint32]0, $Soname,
+        [string[]]$Needed, $exportArray, $importArray, $flags1, $PageSize)
+
+    $address = @{}
+    for ($i = 0; $i -lt $names.Count; $i++) { $address[$names[$i]] = [long]$linked.ExportAt[$i] }
+    $functionOffset = [ordered]@{}
+    $labels = @{}
+    foreach ($name in $exports) {
+        $functionOffset[$name] = $address[$name]
+        $labels[$name] = @{}
+        foreach ($label in $localLabels[$name].PSBase.Keys) { $labels[$name][$label] = $address[$name] + $localLabels[$name][$label] }
+    }
+    $gotSlot = @{}
+    for ($i = 0; $i -lt $imports.Count; $i++) { $gotSlot[$imports[$i]] = [long]$linked.ImportAt[$i] }
+
+    [pscustomobject]@{
+        Bytes     = [byte[]]$linked.Bytes
+        Soname    = $Soname
+        Exports   = $functionOffset
+        Imports   = @($imports)
+        GotSlots  = $gotSlot
+        DataAt    = $address
+        Labels    = $labels
+        Functions = $Functions
+        Isa       = $isa.Id
+        StateBit  = $isa.StateBit
+    }
+}
+
 function New-ElfCodeLibrary {
     <#
         A library with exported functions and imported functions reached through
@@ -4538,6 +4699,11 @@ function New-ElfCodeLibrary {
         # The instruction set of Functions; the target's own when empty.
         [string] $InstructionSet = ''
     )
+
+    # PSC links the library when -PscPath names it and it can complete this
+    # instruction set; this writer stays the fallback and the arm32 path.
+    $psc = New-PscElfCodeLibrary @PSBoundParameters
+    if ($null -ne $psc) { return $psc }
 
     $elf = Get-ElfConstants
     $L = Get-ElfLayout -Class $script:Target.ElfClass
