@@ -17,7 +17,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($setup, [ref]$null, [r
 if ($errors) { throw $errors[0] }
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in 'New-PscWorkspaceImages', 'New-PscModuleImage', 'New-PscDeclarationImage') {
+        $statement.Name -in 'New-PscWorkspaceImages', 'New-PscModuleImage', 'Get-PscSharedModuleSource', 'New-PscDeclarationImage') {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }

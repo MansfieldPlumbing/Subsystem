@@ -11,7 +11,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($setup,[ref]$null,[ref
 if ($errors) { throw $errors[0] }
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in 'New-PscSurfaceImage','New-PscGeometryLibrary','New-PscWorkspaceImages','New-PscModuleImage','New-PscDeclarationImage','New-PscAndroidInteropImage','Get-JniFunctionTable','Get-StartupScriptAssets') {
+        $statement.Name -in 'New-PscSurfaceImage','New-PscGeometryLibrary','New-PscWorkspaceImages','New-PscModuleImage','Get-PscSharedModuleSource','New-PscDeclarationImage','New-PscAndroidInteropImage','Get-JniFunctionTable','Get-StartupScriptAssets') {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
