@@ -60,6 +60,14 @@ foreach ($size in 1, 4096, 1048575, 1048576, 3145729) {
         $direct = $signer::Sign($apk, $certificate.RawData, $rsa)
         if ([Convert]::ToHexString($local.Bytes) -cne [Convert]::ToHexString($psc.Bytes) -or
             [Convert]::ToHexString($local.Bytes) -cne [Convert]::ToHexString($direct.Bytes)) { throw 'PSC and setup.ps1 signed different bytes.' }
+        # PSC's own SHA-256 and RSA, where this PSC has them, sign the same bytes.
+        $own = ''
+        if ($signer.GetMethod('SignWith')) {
+            $numbers = $rsa.ExportParameters($true)
+            $mine = $signer::SignWith($apk, $certificate.RawData, $numbers.Modulus, $numbers.Exponent, $numbers.D)
+            if ([Convert]::ToHexString($mine.Bytes) -cne [Convert]::ToHexString($direct.Bytes)) { throw 'PSC signed different bytes without .NET cryptography.' }
+            $own = ', the same without .NET cryptography'
+        }
         $null = Test-SignedApk -Apk $psc.Bytes -Certificate $certificate
         $verified = $signer::Verify([byte[]]$local.Bytes)
         if ([Convert]::ToHexString($verified.Digest) -cne $local.Digest) { throw 'PSC Verify read a different digest.' }
@@ -67,7 +75,7 @@ foreach ($size in 1, 4096, 1048575, 1048576, 3145729) {
         $refusedLocal = $false; try { $null = Test-SignedApk -Apk $broken -Certificate $certificate } catch { $refusedLocal = $true }
         $refusedPsc = $false; try { $null = $signer::Verify($broken) } catch { $refusedPsc = $true }
         if (-not ($refusedLocal -and $refusedPsc)) { throw "A damaged archive was accepted (setup.ps1 refused: $refusedLocal, PSC refused: $refusedPsc)." }
-        Write-Host ('[PASS] {0}-byte payload: {1} identical bytes, both verifiers accept, both refuse one flipped byte' -f $size, $psc.Bytes.Length)
+        Write-Host ('[PASS] {0}-byte payload: {1} identical bytes{2}, both verifiers accept, both refuse one flipped byte' -f $size, $psc.Bytes.Length, $own)
     } catch { $failures++; Write-Host "[FAIL] $size-byte payload: $($_.Exception.Message)" }
 }
 exit $failures
