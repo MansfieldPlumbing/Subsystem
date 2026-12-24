@@ -8151,7 +8151,11 @@ function Get-PscFaculty {
     # repeats them. Returns $null without -PscPath; callers then keep their
     # local path.
     [OutputType([System.Reflection.Assembly])]
-    param([Parameter(Mandatory)][string] $Faculty)
+    param(
+        [Parameter(Mandatory)][string] $Faculty,
+        # $null, not an error, when the supplied PSC predates this faculty.
+        [switch] $Optional
+    )
 
     if (-not $PscPath) { return $null }
     if ($null -eq $script:PscFaculties) { $script:PscFaculties = @{} }
@@ -8162,7 +8166,10 @@ function Get-PscFaculty {
         $script:PscDocument = $script:PscApi.OpenDocument($source)
     }
     $unit = @($script:PscApi.FacultyUnits | Where-Object { $_.Name -ceq $Faculty })
-    if ($unit.Count -ne 1) { throw "The supplied PSC source has no $Faculty faculty." }
+    if ($unit.Count -ne 1) {
+        if ($Optional) { return $null }
+        throw "The supplied PSC source has no $Faculty faculty."
+    }
     $found = $script:PscDocument.Query('Declaration', $unit[0].Primary, '', 2)
     if ($found.Count -ne 1) { throw "The supplied PSC source needs one $($unit[0].Primary) declaration." }
     $assembly = $script:PscApi.LowerDeclarations($found[0].Target.Parent.Parent, [string[]]$unit[0].Declarations)
@@ -8401,6 +8408,22 @@ function New-SignedApk {
         [Parameter(Mandatory)][byte[]] $Apk,
         [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2] $Certificate
     )
+
+    # PSC signs when -PscPath names a PSC with the ApkSigning faculty;
+    # Test-SignedApk below stays the independent check either way.
+    $assembly = Get-PscFaculty -Faculty 'ApkSigning' -Optional
+    if ($null -ne $assembly) {
+        $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Certificate)
+        if ($null -eq $key) { throw 'The signing certificate carries no RSA private key.' }
+        $signed = $assembly.GetType('PscApkSigner', $true)::Sign($Apk, $Certificate.RawData, $key)
+        return [pscustomobject]@{
+            Bytes          = [byte[]]$signed.Bytes
+            BlockSize      = $signed.BlockSize
+            Digest         = [Convert]::ToHexString($signed.Digest)
+            SignatureSize  = $signed.SignatureSize
+            DirectoryMoved = $signed.BlockSize
+        }
+    }
 
     # Locate the end of central directory record by scanning back for its
     # signature, then read the three sections the scheme digests.
