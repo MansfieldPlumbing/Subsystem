@@ -1,15 +1,15 @@
 # Profile IDs are stable directory names, never executable command lines.
 # The settings file contains preferences only. New named shells are opt-in.
-function Get-WorkspaceProfiles([string]$Root,[string]$Legacy,[string[]]$Tools) {
+function Get-ShellProfiles([string]$Root,[string]$Legacy,[string[]]$Tools) {
     $dir=[IO.Directory]::CreateDirectory([IO.Path]::Combine($Root,'Profiles'))
     if ($dir.LinkTarget) { throw 'Linked profile directory' }
-    $shells=[ordered]@{}
-    $shells['PowerShell']=@{Name='PowerShell';Path=$Legacy}
+    $entries=[ordered]@{}
+    $entries['PowerShell']=@{Name='PowerShell';Path=$Legacy}
     foreach ($folder in $dir.EnumerateDirectories()) {
         if ($folder.LinkTarget -or $folder.Name -notmatch '^[\p{L}\p{N}_-][\p{L}\p{N} _-]{0,39}$' -or $folder.Name -eq 'Defaults') {continue}
         $path=[IO.Path]::Combine($folder.FullName,'Profile.ps1')
         if ([IO.FileInfo]::new($path).LinkTarget) {continue}
-        $shells[$folder.Name]=@{Name=$folder.Name;Path=$path}
+        $entries[$folder.Name]=@{Name=$folder.Name;Path=$path}
     }
     foreach ($tool in $Tools) {
         if (!$tool) { continue }
@@ -18,9 +18,9 @@ function Get-WorkspaceProfiles([string]$Root,[string]$Legacy,[string[]]$Tools) {
             $entry.Name='Files · yazi'
             $entry.Arguments=[string[]]@([IO.Path]::GetFullPath($Root))
         }
-        $shells["pty/$tool"]=$entry
+        $entries["pty/$tool"]=$entry
     }
-    $state=@{Shells=$shells;Default='PowerShell';Edit='Defaults';Overrides=@{};Root=$dir.FullName
+    $state=@{Entries=$entries;Default='PowerShell';Edit='Defaults';Overrides=@{};Root=$dir.FullName
         Path=[IO.Path]::Combine($dir.FullName,'appearance.txt');Schemes=[ordered]@{};Syntax=[ordered]@{}}
     # PowerPadColorScheme.TerminalDefaults: foreground, background, cursor,
     # selection, then 16 ANSI colors. Keep the donor order.
@@ -71,8 +71,8 @@ function Get-WorkspaceProfiles([string]$Root,[string]$Legacy,[string[]]$Tools) {
     if ([IO.File]::Exists($state.Path)) {
         foreach ($line in [IO.File]::ReadAllLines($state.Path)) {
             $id,$key,$val=$line.Split('|')
-            if ($key -eq 'Default' -and $shells.Contains($val)) { $state.Default=$val;continue }
-            if ($id -ne 'Defaults' -and !$shells.Contains($id)) {continue}
+            if ($key -eq 'Default' -and $entries.Contains($val)) { $state.Default=$val;continue }
+            if ($id -ne 'Defaults' -and !$entries.Contains($id)) {continue}
             if (($key -eq 'Schemes' -and $state.Schemes.Contains($val)) -or
                 ($key -eq 'Syntax' -and $state.Syntax.Contains($val))) { $state.Overrides["$id|$key"]=$val }
         }
@@ -91,24 +91,24 @@ function Get-ProfileChoice($State,$Id,$Key) {
 function Set-ProfileChoice($State,$Key,$Value) {
     $id=$State.Edit
     if ($Key -eq 'Edit') {
-        if ($Value -ne 'Defaults' -and !$State.Shells.Contains($Value)) {throw 'Unknown profile'}
+        if ($Value -ne 'Defaults' -and !$State.Entries.Contains($Value)) {throw 'Unknown profile'}
         $State.Edit=$Value
         return
     }
     $next=$State.Overrides.Clone()
     $default=$State.Default
-    if ($Key -eq 'Default' -and $State.Shells.Contains($Value)) { $default=$Value }
+    if ($Key -eq 'Default' -and $State.Entries.Contains($Value)) { $default=$Value }
     elseif ($Key -in 'Syntax','Schemes') {
         if ($Value -eq 'Inherit') { $next.Remove("$id|$Key") }
         elseif ($State[$Key].Contains($Value)) { $next["$id|$Key"]=$Value }
         else { throw 'Unknown scheme' }
     }
     else { throw 'Unknown profile choice' }
-    $lines=@("Workspace|Default|$default") + @(foreach ($pair in $next.GetEnumerator()) { "$($pair.Key)|$($pair.Value)" })
+    $lines=@("Shell|Default|$default") + @(foreach ($pair in $next.GetEnumerator()) { "$($pair.Key)|$($pair.Value)" })
     $temp=$State.Path+'.'+[guid]::NewGuid().ToString('N')
     [IO.File]::WriteAllLines($temp,[string[]]$lines)
     [IO.File]::Move($temp,$State.Path,$true)
     $State.Default=$default
     $State.Overrides=$next
 }
-Export-ModuleMember -Function Get-WorkspaceProfiles,Get-ProfileChoice,Set-ProfileChoice
+Export-ModuleMember -Function Get-ShellProfiles,Get-ProfileChoice,Set-ProfileChoice

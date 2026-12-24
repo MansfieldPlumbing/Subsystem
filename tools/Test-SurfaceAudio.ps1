@@ -23,7 +23,7 @@ function global:Write-AndroidLog { param($Message) }
 function global:Move-CanvasOrigin {}
 function global:Add-CanvasPixels {}
 function global:Remove-CanvasPixels {}
-$tabs=New-ConsoleTabs
+$tabs=New-ShellTabs
 $session=[Activator]::CreateInstance($tabs.GetType().Assembly.GetType('SurfaceSession',$true))
 $session.Labels=[Func[string[]]] { , [string[]]@('Audio test') }
 $session.Frame=[Func[int[],int,int,double,bool]] { param($pixels,$w,$h,$seconds) return $true }

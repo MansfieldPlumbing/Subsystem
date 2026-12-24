@@ -1,4 +1,4 @@
-class WorkspaceTab {
+class ShellTab {
     [int] $Id
     [string] $Caption
     [bool] $Attention
@@ -24,7 +24,7 @@ class SettingCard {
     }
 }
 
-class SettingsTab : WorkspaceTab {
+class SettingsTab : ShellTab {
     [string[]] $Pages = @('Appearance','Input','Tabs','Profiles')
     [SettingCard[]] $Cards
     [int[]] $Accents = @(0xff60cdff,0xffb9a1ff,0xff6ee7b7,0xffffb86b)
@@ -44,7 +44,7 @@ class SettingsTab : WorkspaceTab {
     [string] $Path
     [string] $Warning
 
-    # Shared with Show-WorkspaceSettings. Keep card order, actions and
+    # Shared with Show-ShellSettings. Keep card order, actions and
     # colors together across the Canvas and pre-runspace presentations.
     [string[]] $Labels = @('Text size','Syntax highlighting','Scroll boundary sound','Touch vibration','IME composition')
     [string[]] $Sections = @('Appearance','Feedback')
@@ -100,7 +100,7 @@ class SettingsTab : WorkspaceTab {
             $bytes = [IO.File]::ReadAllBytes($File)
             $legacy = $bytes.Length -eq 5 -and $bytes[0] -eq 1
             $v3 = $bytes.Length -eq 10 -and $bytes[0] -eq 3
-            if ($v3 -and ($bytes[6] -ge $this.Accents.Length -or $bytes[7] -gt 1 -or $bytes[8] -gt 1 -or $bytes[9] -gt 1)) { throw 'Invalid workspace options' }
+            if ($v3 -and ($bytes[6] -ge $this.Accents.Length -or $bytes[7] -gt 1 -or $bytes[8] -gt 1 -or $bytes[9] -gt 1)) { throw 'Invalid shell options' }
             $current = ($v3 -or ($bytes.Length -eq 6 -and $bytes[0] -eq 2)) -and $bytes[5] -le 1
             if ((!$legacy -and !$current) -or $bytes[1] -lt 60 -or $bytes[1] -gt 180 -or
                 $bytes[2] -gt 1 -or $bytes[3] -gt 1 -or $bytes[4] -gt 1) { throw 'Invalid preferences' }
@@ -157,8 +157,8 @@ class SettingsTab : WorkspaceTab {
 }
 
 class TabStrip {
-    [Collections.Generic.List[WorkspaceTab]] $Items = [Collections.Generic.List[WorkspaceTab]]::new()
-    [WorkspaceTab] $Active
+    [Collections.Generic.List[ShellTab]] $Items = [Collections.Generic.List[ShellTab]]::new()
+    [ShellTab] $Active
     hidden [int] $ReturnId
     hidden [int] $NextId = 1
     [int] $First
@@ -167,7 +167,7 @@ class TabStrip {
     [float] $Button
     [float] $Start
 
-    [void] Add([WorkspaceTab] $Tab) {
+    [void] Add([ShellTab] $Tab) {
         if ($this.Items.Contains($Tab)) { throw 'Tab already open.' }
         $Tab.Id = $this.NextId++
         if ($this.InsertAdjacent() -and $null -ne $this.Active) {
@@ -177,7 +177,7 @@ class TabStrip {
         $this.Select($Tab)
     }
 
-    [void] Select([WorkspaceTab] $Tab) {
+    [void] Select([ShellTab] $Tab) {
         if (!$this.Items.Contains($Tab)) { throw 'Tab is not open.' }
         if ($Tab -is [SettingsTab] -and $null -ne $this.Active -and $this.Active -ne $Tab) {
             $this.ReturnId = $this.Active.Id
@@ -215,7 +215,7 @@ class TabStrip {
         $this.Width = [Math]::Min(4.2*$this.Button, ($Available-$this.Button-2*$this.Start)/$this.Visible)
     }
 
-    [WorkspaceTab] Hit([float] $X) {
+    [ShellTab] Hit([float] $X) {
         $i = [int][Math]::Floor(($X-$this.Start)/$this.Width)
         if ($i -lt 0 -or $i -ge $this.Visible) { return $null }
         return $this.Items[$this.First+$i]
@@ -268,7 +268,7 @@ class TabStrip {
 
 }
 
-class ConsoleTabs : TabStrip {
+class ShellTabs : TabStrip {
     # Optional typed SurfaceSession from the pre-runspace presenter. Kept
     # opaque here so the plain console build can omit the graphics types.
     [object] $Surface
@@ -305,10 +305,14 @@ class ConsoleTabs : TabStrip {
         return $size * ($ratio * $ratio)
     }
 
-    static [ConsoleTabs] Open([string] $Directory) {
-        $workspace = [ConsoleTabs]::new()
-        $workspace.Settings.Load([IO.Path]::Combine($Directory,'workspace.prefs'))
-        return $workspace
+    static [ShellTabs] Open([string] $Directory) {
+        $shell = [ShellTabs]::new()
+        # Builds before the Shell rename saved these as workspace.prefs.
+        $prefs = [IO.Path]::Combine($Directory,'shell.prefs')
+        $earlier = [IO.Path]::Combine($Directory,'workspace.prefs')
+        if (![IO.File]::Exists($prefs) -and [IO.File]::Exists($earlier)) { [IO.File]::Copy($earlier,$prefs) }
+        $shell.Settings.Load($prefs)
+        return $shell
     }
 
     [bool] Layout([int] $WidthPx, [int] $HeightPx, [int] $Left, [int] $Top, [int] $Right, [int] $Bottom) {
@@ -518,7 +522,7 @@ class SurfaceSession {
 # Compiled entry for the optional Settings-first launch. The owning activity
 # supplies typed calls to the platform JNI table. Only Dialog is a global ref.
 class AndroidSettings {
-    [ConsoleTabs] $Workspace
+    [ShellTabs] $Shell
     [IntPtr] $Activity
     [IntPtr] $Window
     [IntPtr] $Queue
@@ -563,7 +567,7 @@ class AndroidSettings {
         $this.Activity = $NativeActivity
         $this.Env = [Runtime.InteropServices.Marshal]::ReadIntPtr($NativeActivity,16)
         $this.Peer = [Runtime.InteropServices.Marshal]::ReadIntPtr($NativeActivity,24)
-        $this.Workspace = [ConsoleTabs]$Initial
+        $this.Shell = [ShellTabs]$Initial
         [AndroidSettings]::Current = $this
         if ($this.PushLocalFrame.Invoke($this.Env,320) -lt 0) { $this.Check('PushLocalFrame'); throw 'Local frame unavailable' }
         try {
@@ -589,7 +593,7 @@ class AndroidSettings {
             elseif ($Slot -eq 5) {
                 [AndroidSettings]::Current = $null
                 $panel.Dismiss()
-                $panel.Report('WORKSPACE Settings destroyed')
+                $panel.Report('SHELL Settings destroyed')
             }
         }
         catch { $panel.Log.Invoke('Settings lifecycle failed') }
@@ -624,14 +628,14 @@ class AndroidSettings {
                 else { $panel.Show() }
             }
             elseif ($command -eq 8 -or $command -eq 26 -or $command -eq 27) {
-                $panel.Workspace.Settings.FullPage = $command -eq 27
-                $panel.Workspace.SelectSurface = $command -eq 26
-                $panel.Report('WORKSPACE requested PowerShell')
-                $panel.Workspace.Surface = $panel.App
+                $panel.Shell.Settings.FullPage = $command -eq 27
+                $panel.Shell.SelectSurface = $command -eq 26
+                $panel.Report('SHELL requested PowerShell')
+                $panel.Shell.Surface = $panel.App
                 $panel.Dismiss()
                 $table = [Runtime.InteropServices.Marshal]::ReadIntPtr($panel.Activity)
                 [Runtime.InteropServices.Marshal]::WriteIntPtr($table,40,[IntPtr]::Zero)
-                try { [void]$panel.Launch.Invoke($panel.Activity,$panel.Workspace) }
+                try { [void]$panel.Launch.Invoke($panel.Activity,$panel.Shell) }
                 finally { [AndroidSettings]::Current = $null }
             }
             elseif ($command -eq 9) {
@@ -639,10 +643,10 @@ class AndroidSettings {
                 $panel.Set($panel.Peer,'finish','()V',[IntPtr]::Zero)
             }
             else {
-                $panel.Workspace.Settings.Change($command)
+                $panel.Shell.Settings.Change($command)
                 if ($command -le 4) { $panel.SwitchStyle($View,$command) }
                 $panel.Title()
-                $panel.Report('WORKSPACE Settings changed')
+                $panel.Report('SHELL Settings changed')
             }
         }
         catch { $panel.Log.Invoke('Settings click failed ' + $_.Exception.Message) }
@@ -1019,7 +1023,7 @@ class AndroidSettings {
         $this.AttachImage($body)
         $this.Deck = [ControlDeck]::new()
         $layoutKey = $this.App.Frame.Method.Module.ModuleVersionId.ToString()
-        $this.Deck.Open($this.Workspace.Settings.Path+'.'+$layoutKey+'.controls',$count)
+        $this.Deck.Open($this.Shell.Settings.Path+'.'+$layoutKey+'.controls',$count)
         $this.Deck.Unit = [int]($this.LineHeight*1.7)
         $reserve = $this.Widget('android/view/View')
         $room = [int]([Math]::Ceiling($count/3.0)*$this.Deck.Unit*1.25)
@@ -1039,11 +1043,11 @@ class AndroidSettings {
             $this.AddRow($list,25,'Show controls',$false)
         }
         $this.AddRow($list,26,'Open in tab',$false)
-        $this.AddRow($list,21,'Workspace',$false)
+        $this.AddRow($list,21,'Shell',$false)
         $this.Set($scroll,'addView','(Landroid/view/View;)V',$list)
         $this.Set($dialogRef,'setContentView','(Landroid/view/View;)V',$scroll)
         $this.Dialog = $this.Keep($dialogRef)
-        $this.Label($this.Dialog,'setTitle','Pwsh workspace')
+        $this.Label($this.Dialog,'setTitle','Pwsh shell')
         $this.Set($dialogRef,'show','()V',[IntPtr]::Zero)
         $this.Expand($dialogRef)
         $this.RequestFrame()
@@ -1193,7 +1197,7 @@ class AndroidSettings {
     [void] SwitchStyle([IntPtr] $View,[int] $Id) {
         # The console's 0.86 x 0.44 track, using Android's switch input
         # and accessibility semantics. Reuse the same state palette.
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         $unit = $this.LineHeight * 1.54
         $height = [int]($unit * 0.44)
         $trackRef = $this.Shape($prefs.Track($Id),[float]$height,[int]($unit * 0.86),$height)
@@ -1209,7 +1213,7 @@ class AndroidSettings {
         $win = $this.CallObjectMethodA.Invoke($this.Env,$DialogRef,$method,[IntPtr]::Zero)
         $this.Check('getWindow')
         if ($win -eq [IntPtr]::Zero) { throw 'No dialog window' }
-        $bg = $this.Shape($this.Workspace.Settings.PageColor,0.0,0,0)
+        $bg = $this.Shape($this.Shell.Settings.PageColor,0.0,0,0)
         $this.Set($win,'setBackgroundDrawable','(Landroid/graphics/drawable/Drawable;)V',$bg)
         $this.Pair($win,'setLayout',-1,-1)
     }
@@ -1221,7 +1225,7 @@ class AndroidSettings {
         $this.Set($view,'setId','(I)V',[IntPtr]::new($Id))
         $this.SizeText($view,$Sp)
         $this.Label($view,'setText',$Text)
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         if ($Id -eq 10) {
             $cl = $this.GetObjectClass.Invoke($this.Env,$view)
             $this.Check('TextView')
@@ -1253,7 +1257,7 @@ class AndroidSettings {
         $view = $this.Widget($kind)
         $this.Label($view,'setText',$Text)
         $this.Set($view,'setId','(I)V',[IntPtr]::new($Id))
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         $this.SizeText($view,15.0)
         $this.Background($view,$prefs.CardColor)
         $this.Set($view,'setTextColor','(I)V',[IntPtr]::new($prefs.LabelColor))
@@ -1288,7 +1292,7 @@ class AndroidSettings {
     }
 
     [void] Show() {
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         $dialogRef = $this.Widget('android/app/Dialog')
         $this.Set($dialogRef,'setCancelable','(Z)V',[IntPtr]::Zero)
         $scroll = $this.Widget('android/widget/ScrollView')
@@ -1328,11 +1332,11 @@ class AndroidSettings {
         $this.Title()
         $this.Set($dialogRef,'show','()V',[IntPtr]::Zero)
         $this.Expand($dialogRef)
-        $this.Report('WORKSPACE Settings ready')
+        $this.Report('SHELL Settings ready')
     }
 
     [void] Title() {
-        $prefs = $this.Workspace.Settings
+        $prefs = $this.Shell.Settings
         $text = 'Settings   ' + $prefs.Zoom.ToString() + '%'
         if ($prefs.Warning) { $text = $prefs.Warning }
         $this.Label($this.Dialog,'setTitle',$text)

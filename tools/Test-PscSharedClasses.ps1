@@ -6,8 +6,8 @@ param([Parameter(Mandatory)][string] $PscPath)
 $ErrorActionPreference = 'Stop'
 $PscPath = (Resolve-Path -LiteralPath $PscPath).ProviderPath
 $modules = [ordered]@{
-    Surface = 'modules/Workspace.psm1'
-    AndroidSurface = 'modules/Workspace.psm1'
+    Surface = 'modules/Shell.psm1'
+    AndroidSurface = 'modules/Shell.psm1'
     Terminal = 'modules/Console.psm1'
 }
 $api = & $PscPath -Mode Api

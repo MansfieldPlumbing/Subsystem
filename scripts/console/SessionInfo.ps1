@@ -1,7 +1,7 @@
 # A session report that also leaves the app folder available at the prompt.
 $Apps = [IO.Path]::Combine($env:PWSH_USER_SCRIPTS, 'Apps')
 [void][IO.Directory]::CreateDirectory($Apps)
-'Workspace'
+'Session info'
 "PowerShell   $($PSVersionTable.PSVersion)"
 "Runtime      $([Runtime.InteropServices.RuntimeInformation]::FrameworkDescription)"
 "Process      $([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)"

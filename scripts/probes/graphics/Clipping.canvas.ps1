@@ -1,5 +1,5 @@
 # Pixel and clip checks adapted from scripts/probes/hardware-canvas/Profile.ps1.
-# The workspace owns the surface. This check does not require the pinned icon font.
+# The shell owns the surface. This check does not require the pinned icon font.
 @{
     State = @{}
     Input = {

@@ -6,11 +6,11 @@ $pad=[Reflection.Assembly]::LoadFrom((Resolve-Path $PowerPadPath).ProviderPath)
 $modelType=$pad.GetType('PowerPadModel',$true)
 $prefsType=$pad.GetType('PowerPadSettings',$true)
 $api=& $PscPath -Mode Api
-$doc=$api.OpenDocument((Resolve-Path "$PSScriptRoot/../modules/Workspace.psm1").ProviderPath)
+$doc=$api.OpenDocument((Resolve-Path "$PSScriptRoot/../modules/Shell.psm1").ProviderPath)
 $scope=$doc.Query('Declaration','TabStrip','',256)[0].Target.Parent.Parent
-$image=$api.LowerDeclarations($scope,[string[]]@('WorkspaceTab','SettingCard','SettingsTab','TabStrip','ConsoleTabs'))
-$stripType=$image.GetType('ConsoleTabs',$true)
-$tabType=$image.GetType('WorkspaceTab',$true)
+$image=$api.LowerDeclarations($scope,[string[]]@('ShellTab','SettingCard','SettingsTab','TabStrip','ShellTabs'))
+$stripType=$image.GetType('ShellTabs',$true)
+$tabType=$image.GetType('ShellTab',$true)
 function Compare-Strip($stage) {
     $expected=$model.State().Tabs
     if (($expected.Id -join ',') -ne ($strip.Items.Id -join ',') -or $model.Active().Id -ne $strip.Active.Id) {

@@ -1,4 +1,4 @@
-# Workspace apps
+# Apps
 
 The PSC ConsoleHost build includes Notepad and Cube in the new-tab dropdown.
 The builder compiles the admitted PowerPad document, caption and lexical declarations
@@ -9,7 +9,7 @@ Notepad script is `scripts/probes/graphics/Notepad.template.ps1`.
 Build the three apps in a fresh directory with PowerShell 7.7 from the repository root.
 
 ```powershell
-./tools/New-WorkspaceApps.ps1 -PscPath ../psc/PSC.ps1 -PowerPadPath ../PowerPad/PowerPad.ps1 -OutputDirectory ./build/Apps
+./tools/New-ShellApps.ps1 -PscPath ../psc/PSC.ps1 -PowerPadPath ../PowerPad/PowerPad.ps1 -OutputDirectory ./build/Apps
 ```
 
 Copy each generated script into the test app's `$env:PWSH_USER_SCRIPTS/Apps` directory to exercise an independent copy. The built-in Notepad and Cube are already available in a PSC ConsoleHost build. Other samples can be opened from the dropdown in the tab strip.
@@ -25,7 +25,7 @@ Edit the templates and regenerate the scripts when changing an adapter. Only ope
 
 Open the tab dropdown. **Save clipboard as script** creates a new UTF-8 file in
 `$env:PWSH_USER_SCRIPTS/Apps`. Choose the script separately to run it in
-its own tab. **Workspace** opens a PowerShell tab with the folder in `$Apps`.
+its own tab. **Session info** opens a PowerShell tab with the folder in `$Apps`.
 
 In Notepad use **File → Save as script…** to give a script a name and add it
 to the tab menu. **Open script…** reads a regular script without executing it.
@@ -41,7 +41,7 @@ Reopen the tab menu to refresh. Close and reopen a previously loaded app to
 use an updated version.
 
 ```powershell
-./tools/Send-WorkspaceApp.ps1 -Package dev.mansfieldplumbing.pwsh.fileslab -Path ./build/Apps/Notepad.canvas.ps1
+./tools/Send-ShellApp.ps1 -Package dev.mansfieldplumbing.pwsh.fileslab -Path ./build/Apps/Notepad.canvas.ps1
 ```
 
 ## Bundle a terminal program

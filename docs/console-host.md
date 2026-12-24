@@ -1,5 +1,7 @@
 # Console host, startup and Recovery
 
+The tab host was called the workspace until Dec 24, 2026, and is now the Shell (`modules/Shell.psm1`, `Pwsh.Shell`). Dated receipts below keep the name they were recorded under.
+
 Status: design, 2026-10-02. Nothing here is proven until its receipt exists.
 The console core it builds on is specified in
 [console-reference.md](console-reference.md); the gates are in
@@ -13,7 +15,7 @@ to setup.ps1 with the usual signing and payload arguments. Without PscPath
 the same workspace declarations run as PowerShell source. The PSC build
 packages three CoreLib-only assemblies in the mapped store.
 
-- Pwsh.Workspace opens tabs and preferences before the UI runspace. It owns
+- Pwsh.Shell opens tabs and preferences before the UI runspace. It owns
   tab state, focus, overflow, app discovery and content geometry in pixels.
 - Pwsh.Terminal supplies the VT parser, typed actions, SGR, cell packing,
   Unicode width and palette. The viewport and editor remain in Console.psm1.
@@ -21,7 +23,7 @@ packages three CoreLib-only assemblies in the mapped store.
   AndroidCanvas retains the borrowed environment, delegates and callback roots.
 
 CoreCLR runs the three assemblies. ARM64 builds also pass the compiled
-ConsoleTabs.DistanceSquared and PinchSize methods through PSC's metadata-only
+ShellTabs.DistanceSquared and PinchSize methods through PSC's metadata-only
 CIL analysis and LowerA64Float64. PSC's ElfEncoding faculty writes and
 reads back libpwsh-geometry.so. The builder checks both signatures and all
 12 instruction words. No ILC or NativeAOT step is involved.
@@ -43,7 +45,7 @@ allocator uses postfix increment. Run `./tools/Test-PscUnary.ps1 -PscPath <path-
 to compare the compiler against PowerShell for locals, members, indexed
 updates and nullable values, and verify deterministic emission.
 
-Run `./tools/Test-PscWorkspace.ps1 -PscPath <path-to-PSC.ps1>` in a fresh
+Run `./tools/Test-PscShell.ps1 -PscPath <path-to-PSC.ps1>` in a fresh
 PowerShell 7.7 process. It exercises the packaged script boundaries, tab
 and PTY suites, terminal checks and a synthetic JNI table. It also compares
 two complete ELF builds and checks rejection of a wrong type, bad jump,
@@ -79,7 +81,7 @@ production. The local test build includes both pinned executables.
 APK v2 verified, 142935610 bytes, SHA-256
 `2EB238E59C44EAEBB405D4E76FAF148952D7AFEF6B83598AB36B2CC5F343FA33`.
 
-- The compiled AndroidSettings controller in modules/Workspace.psm1
+- The compiled AndroidSettings controller in modules/Shell.psm1
   uses Android widgets, header-derived JNI calls and the owned DEX click
   listener. SettingsTab.Change is shared with the Canvas settings page.
   CoreCLR starts. SMA remains packaged. The native entry still has the
@@ -92,7 +94,7 @@ APK v2 verified, 142935610 bytes, SHA-256
   followed at 11:46:55.925. The console adopted the same workspace,
   matched ten ARM64 geometry results, and drew 49 by 51 at 11:46:59.547.
   Connect-AndroidSurface hands the live input queue and window to the UI.
-- Run tools/Test-PscWorkspace.ps1 with -PscPath in PowerShell 7.7.
+- Run tools/Test-PscShell.ps1 with -PscPath in PowerShell 7.7.
   It includes Test-PscSettings.ps1 with synthetic JNI delegates. Source
   tabs, parsers, input, terminal and PTY tests also passed. scripts/adb.ps1
   installed the APK, operated Settings and captured logs and screenshots.
@@ -101,10 +103,10 @@ APK v2 verified, 142935610 bytes, SHA-256
 ### Presentation sources and reuse
 
 - The shipped console grew from scripts/probes/console-screen/Profile.ps1.
-  scripts/console/Start-Console.ps1 contains Show-WorkspaceSettings and
+  scripts/console/Start-Console.ps1 contains Show-ShellSettings and
   Invoke-SettingsTouch. The original tab, command, Canvas, input, PTY and
   session implementations remain the paths used after handoff.
-- SettingsTab in modules/Workspace.psm1 owns row captions, sections,
+- SettingsTab in modules/Shell.psm1 owns row captions, sections,
   preference changes, persistence, switch state and colors for both views.
   The PSC startup presenter adapts the console's rounded cards and switch
   proportions using JNI and Android controls. The activity still owns the
@@ -235,7 +237,7 @@ activity through AndroidSMA and needs adaptation for a tab.
 
 Show controls opens the optional button layout. Choose Edit controls, drag
 a button to move it or tap to cycle its size, then choose Done. Positions
-are relative to available travel. The workspace stores the layout under
+are relative to available travel. The shell stores the layout under
 the app assembly's module ID, so replacing the app can reset the layout.
 
 The scanner interpolates reciprocal depth per pixel. The winning face also
@@ -346,7 +348,7 @@ The first OnePlus test APK (SHA-256
 reported SMA absent before and after a swipe and an R key press. The
 last frame before Workspace was 84. The same state was visible at frame
 85 after reopening. The activity also resumed during Spin. On the host
-Test-PscWorkspace runs Test-PscSurface against the packaged assemblies.
+Test-PscShell runs Test-PscSurface against the packaged assemblies.
 
 ## Names
 
@@ -507,7 +509,7 @@ Names allow letters, digits, spaces, underscores and hyphens up to 40
 characters. Defaults is reserved. The built-in PowerShell entry uses
 the old app files directory until a Profiles/PowerShell folder exists.
 Packaged PTY tools are separate launchers and never execute Profile.ps1.
-Use tools/Test-WorkspaceProfiles.ps1 to check startup and inheritance.
+Use tools/Test-ShellProfiles.ps1 to check startup and inheritance.
 
 Tap a tab to focus it, or tap its active title to toggle the keyboard.
 Use the chevrons when the strip overflows. The square stops a running
@@ -526,11 +528,11 @@ midpoints. Move the existing object by ID, then select it. Run
 tools/Test-PowerPadTabs.ps1 with the same -PscPath and -PowerPadPath
 as the graphics test to compare the compiled models. PTY programs that
 enable DEC private mode 1004 receive focus-out and focus-in sequences
-when the selected tab changes. This covers tab focus within the workspace.
+when the selected tab changes. This covers tab focus within the shell.
 
 The strip uses Canvas coordinates and system text independent of terminal
 zoom. Open the flyout beside **+** or press Ctrl+Shift+P. **New tab** lists
-PowerShell, Settings, Workspace, the packaged tools and private apps.
+PowerShell, Settings, Session info, the packaged tools and private apps.
 **Open tabs** switches directly to a live session. Its rows carry object
 references so tabs with matching names remain distinct. Left/Right or Tab
 switches groups. Up/Down moves focus and Enter activates. Escape dismisses
@@ -563,31 +565,31 @@ within the activity and requests no Android permissions.
 Text size adjusts the shared console scale. Tap the percentage to restore
 100%. Pinch zoom remains temporary. Syntax highlighting affects the prompt
 and newly submitted commands. Scroll boundary audio and touch vibration
-are independent. Changes are saved in the app's private workspace.prefs
+are independent. Changes are saved in the app's private shell.prefs (builds before the Shell rename used workspace.prefs, which is copied once)
 file. A warning appears if persistence fails.
 
-### Extending the workspace UI
+### Extending the shell UI
 
 Use PowerPadSettingCard, Paint-Settings, PowerPadMenuRow and Paint-MenuRows
 in PowerPad.ps1 as the upstream references. The PSC-lowered SettingCard
-records in modules/Workspace.psm1 carry page, command, control type, title
+records in modules/Shell.psm1 carry page, command, control type, title
 and subtitle. Keep preference IDs stable. Wire a toggle into Enabled and
 Change, its consuming behavior and the versioned preference reader/writer.
 The current 10-byte v3 file extends the v2 fields with accent index,
 compact layout, adjacent insertion and activity indicators. Invalid records
 are rejected before applying any field. Exercise older versions in
-tools/Test-ConsoleTabs.ps1.
+tools/Test-ShellTabs.ps1.
 
-Show-WorkspaceSettings creates hit regions from the same coordinates it
+Show-ShellSettings creates hit regions from the same coordinates it
 paints. Add a new control kind there only when existing ones cannot express
 the interaction. Open-AppMenu binds each row to its action and data.
 Show-AppMenu and Invoke-AppMenuInput share the active group and paging state.
 Test-ConsoleInput.ps1 runs the actual Android handler with host substitutes.
-Test-PscWorkspace.ps1 runs it again against the packaged assemblies.
+Test-PscShell.ps1 runs it again against the packaged assemblies.
 
 ### Script apps
 
-Choose **Workspace.ps1** from the dropdown to open a separate PowerShell
+Choose **Session info** from the dropdown to open a separate PowerShell
 tab with a runtime report. It creates the private Apps folder and leaves
 its path in `$Apps`. Save a trusted script there, for example
 

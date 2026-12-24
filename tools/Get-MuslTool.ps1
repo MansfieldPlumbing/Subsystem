@@ -4,7 +4,7 @@
 Acquire one pinned ARM64 executable for setup.ps1 -NativeExecutable.
 .DESCRIPTION
 Use -Entry for a ZIP member, omit for a raw ELF. No archive paths are
-extracted. The -Yazi preset opens the workspace file browser. setup.ps1
+extracted. The -Yazi preset opens the app's file browser. setup.ps1
 remains responsible for validating the full static ELF and APK.
 #>
 [CmdletBinding(DefaultParameterSetName='Download')]

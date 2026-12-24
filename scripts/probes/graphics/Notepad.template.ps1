@@ -7,7 +7,7 @@ $tabType=$image.GetType('PowerPadTab',$true)
 $syntaxType=$image.GetType('PowerPadSyntaxColors',$true)
 $folder=[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,'Notes'))
 $apps=[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:PWSH_USER_SCRIPTS,'Apps'))
-if ($folder.LinkTarget -or $apps.LinkTarget) { throw 'Linked workspace folder' }
+if ($folder.LinkTarget -or $apps.LinkTarget) { throw 'Linked app folder' }
 $s=@{
     Apps=$apps;IsScript=$false;OpenScript=$false;SaveScript=$false
     Type=$type; Lexer=$lexer; SyntaxType=$syntaxType; Doc=$type::new(''); Folder=$folder; Tab=$tabType::new()

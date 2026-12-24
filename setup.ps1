@@ -64,7 +64,7 @@ param(
 
     [string] $OutputDirectory = '',
 
-    # Explicit PSC source for the ConsoleHost workspace and APK archive.
+    # Explicit PSC source for the ConsoleHost shell and APK archive.
     [string] $PscPath = '',
     [switch] $SettingsFirst,
     [string] $SurfacePath = '',
@@ -243,7 +243,7 @@ OPTIONS
   -SurfacePath <path>      Compile a trusted Surface script and launch it before Settings.
   -DiagnosticPackageName <package>  Distinct local debug package with an explicit diagnostic signing identity.
   -SettingsFirst            ARM64 PSC ConsoleHost only. Open Settings before loading SMA.
-  -PscPath <path>           Compile the ConsoleHost workspace with PSC and
+  -PscPath <path>           Compile the ConsoleHost shell with PSC and
                             use the same compiler for APK assembly.
   -NativeExecutable <path> Package static ARM64 ELFs for ConsoleHost.
   -NativeExecutableSha256  One SHA-256 per input, in matching order.
@@ -2223,7 +2223,7 @@ function Add-SettingsEntry {
     }
     if ($SurfaceType) {
         # Direct CLI bindings to the PSC app. Only the presenter knows
-        # Android. The app has no dependency on the workspace assembly.
+        # Android. The app has no dependency on the shell assembly.
         $field = $Panel.GetField('App')
         $sessionType = $field.FieldType
         $session = $il.DeclareLocal($sessionType)
@@ -2982,7 +2982,7 @@ function New-PscModuleImage {
 }
 
 function New-PscGeometryLibrary {
-    param([string] $Compiler, [string] $Directory, [byte[]] $Workspace)
+    param([string] $Compiler, [string] $Directory, [byte[]] $Shell)
     $api = & $Compiler -Mode Api -ErrorAction Stop
     $doc = $api.OpenDocument($Compiler)
     $scope = $doc.Query('Declaration','PscElfCodeLibrary','',2)[0].Target.Parent.Parent
@@ -2994,8 +2994,8 @@ function New-PscGeometryLibrary {
     $exports = [array]::CreateInstance($export,2)
     $path = Join-Path $Directory ("geometry-" + [guid]::NewGuid().ToString('N') + '.dll')
     try {
-        [IO.File]::WriteAllBytes($path,$Workspace)
-        $methods = & $Compiler -Mode AnalyzeCilIr -MetadataOnly -AssemblyPath $path -ClassName ConsoleTabs `
+        [IO.File]::WriteAllBytes($path,$Shell)
+        $methods = & $Compiler -Mode AnalyzeCilIr -MetadataOnly -AssemblyPath $path -ClassName ShellTabs `
             -MethodNames DistanceSquared,PinchSize -ErrorAction Stop
     }
     finally { [IO.File]::Delete($path) }
@@ -3078,34 +3078,34 @@ function New-PscStockApps {
     finally { $stage.Delete($true) }
 }
 
-function New-PscWorkspaceImages {
+function New-PscShellImages {
     param([string] $Compiler, [string] $Directory)
-    $classes = @('WorkspaceTab','SettingCard','SettingsTab','TabStrip','ConsoleTabs','SurfaceSession',
+    $classes = @('ShellTab','SettingCard','SettingsTab','TabStrip','ShellTabs','SurfaceSession',
         'SurfaceTheme','SurfaceHitNode','SurfaceHitTree','SurfaceDrawList','SurfaceSettingsScene','AndroidCanvasBridge')
     if ($SettingsFirst) { $classes += 'ControlDeck','AndroidSettings' }
     # The hit tree, draw list, canvas bridge and terminal parser are PSC's
     # Surface, AndroidSurface and Terminal faculties when PSC has them.
-    $workspace = New-PscModuleImage $Compiler $Directory 'Pwsh.Workspace' `
-        (Join-Path $script:RepositoryRoot 'modules/Workspace.psm1') $classes @('Surface','AndroidSurface')
+    $shell = New-PscModuleImage $Compiler $Directory 'Pwsh.Shell' `
+        (Join-Path $script:RepositoryRoot 'modules/Shell.psm1') $classes @('Surface','AndroidSurface')
     $terminal = New-PscModuleImage $Compiler $Directory 'Pwsh.Terminal' `
         (Join-Path $script:RepositoryRoot 'modules/Console.psm1') @(
             'ConsoleStyle','ConsoleCells','ConsoleWidth','ConsoleActionKind','ConsoleAction','ConsoleParser','ConsoleSgr') @('Terminal')
     if ($script:PscSharedDrift -and $script:PscSharedDrift.Count) {
         Write-Host "  Using PSC's copy of: $($script:PscSharedDrift -join ', ') (the module's copy differs)."
     }
-    $type = $workspace.Assembly.GetType('ConsoleTabs',$true)
-    if (!$type.GetMethod('Open',[type[]]@([string])).IsStatic) { throw 'Missing workspace entry.' }
-    # The first workspace exposed an older compiler returning the new value
+    $type = $shell.Assembly.GetType('ShellTabs',$true)
+    if (!$type.GetMethod('Open',[type[]]@([string])).IsStatic) { throw 'Missing shell entry.' }
+    # The first shell exposed an older compiler returning the new value
     # from postfix ++. Refuse that compiler before assembling the APK.
     $tabs = [Activator]::CreateInstance($type)
     $tabs.OpenSettings()
     if ($tabs.Active.Id -ne 1) { throw 'PSC did not preserve postfix tab allocation. Run tools/Test-PscUnary.ps1.' }
     $script:ConsoleScriptBytes = $terminal.Script
-    return [pscustomobject]@{ Workspace=$workspace.Bytes; Terminal=$terminal.Bytes; Type=$type }
+    return [pscustomobject]@{ Shell=$shell.Bytes; Terminal=$terminal.Bytes; Type=$type }
 }
 
 function New-ManagedHostAssemblyBytes {
-    param([type] $WorkspaceType,[type] $SurfaceType)
+    param([type] $ShellType,[type] $SurfaceType)
     # Dev.MansfieldPlumbing.Pwsh: the managed entries the emitted native host
     # reaches through coreclr_create_delegate. It references SMA and CoreLib
     # only; no Android binding assembly is loaded or referenced.
@@ -3141,16 +3141,16 @@ function New-ManagedHostAssemblyBytes {
         # Borrowed for this NativeActivity invocation; never publish one
         # process-global current Activity. native_activity.h owns its lifetime.
         $nativeActivity = [Linq.Expressions.Expression]::Parameter([IntPtr], 'nativeActivity')
-        $workspace = [Linq.Expressions.Expression]::Parameter([object], 'workspace')
-        $openWorkspace = New-ClrConstant $null ([object])
-        if ($WorkspaceType) {
-            $openWorkspace = New-StaticCall (Get-ExactMethod $WorkspaceType 'Open' @([string])) @(
+        $shell = [Linq.Expressions.Expression]::Parameter([object], 'shell')
+        $openShell = New-ClrConstant $null ([object])
+        if ($ShellType) {
+            $openShell = New-StaticCall (Get-ExactMethod $ShellType 'Open' @([string])) @(
                 (New-ClrProperty $null (Get-ExactProperty ([AppContext]) 'BaseDirectory')))
         }
         $runspaceType = [Management.Automation.Runspaces.Runspace]
         $issVar = [Linq.Expressions.Expression]::Variable([Management.Automation.Runspaces.InitialSessionState], 'iss')
         $runspaceVar = [Linq.Expressions.Expression]::Variable($runspaceType, 'runspace')
-        $shellVar = [Linq.Expressions.Expression]::Variable([powershell], 'shell')
+        $shellVar = [Linq.Expressions.Expression]::Variable([powershell], 'powershell')
         $resultVar = [Linq.Expressions.Expression]::Variable([int], 'result')
         $filesVar = [Linq.Expressions.Expression]::Variable([string], 'files')
         $profileVar = [Linq.Expressions.Expression]::Variable([string], 'profile')
@@ -3167,7 +3167,7 @@ function New-ManagedHostAssemblyBytes {
             (New-ClrProperty $first (Get-ExactProperty ([psobject]) 'BaseObject')), [int])
         $nativeHostType = $module.DefineType('Dev.MansfieldPlumbing.Pwsh.NativeHost',
             [Reflection.TypeAttributes]'Public,Abstract,Sealed,BeforeFieldInit')
-        $panel = if ($SettingsFirst) { $WorkspaceType.Assembly.GetType('AndroidSettings',$true) }
+        $panel = if ($SettingsFirst) { $ShellType.Assembly.GetType('AndroidSettings',$true) }
         $bindPeers = Add-NativePeerMethods -Module $module -Owner $nativeHostType -Panel $panel -LogWrite $logWrite -ErrorPriority $errorPriority
         $concat = Get-ExactMethod ([string]) 'Concat' @([string], [string])
         $hexText = { param($value) New-ClrCall $value (Get-ExactMethod ([int]) 'ToString' @([string])) @((New-ClrConstant 'x8' ([string]))) }
@@ -3444,7 +3444,7 @@ function New-ManagedHostAssemblyBytes {
             (New-ClrCall $sessionState (Get-ExactMethod ([Management.Automation.Runspaces.SessionStateProxy]) 'SetVariable' @([string], [object])) @(
                 (New-ClrConstant 'NativeActivityHandle' ([string])), [Linq.Expressions.Expression]::Convert($nativeActivity, [object]))),
             (New-ClrCall $sessionState (Get-ExactMethod ([Management.Automation.Runspaces.SessionStateProxy]) 'SetVariable' @([string], [object])) @(
-                (New-ClrConstant 'InitialWorkspace' ([string])), $workspace)),
+                (New-ClrConstant 'InitialShell' ([string])), $shell)),
             (New-ClrAssign $shellVar (New-StaticCall (Get-ExactMethod ([powershell]) 'Create' @($runspaceType)) @($runspaceVar))),
             (New-ClrCall $shellVar (Get-ExactMethod ([powershell]) 'AddScript' @([string])) @((New-ClrConstant '0x50575348' ([string])))),
             (New-ClrAssign $resultVar $firstValue),
@@ -3454,9 +3454,9 @@ function New-ManagedHostAssemblyBytes {
             $startPhase,
             $resultVar)
         # Keep SMA references inside Run. The caller can open the compiled
-        # workspace and its preferences before JIT compilation of this method.
+        # shell and its preferences before JIT compilation of this method.
         $run = Add-PersistedMethod $nativeHostType 'Run' ([Reflection.MethodAttributes]'Private,Static,HideBySig') ([int]) @([IntPtr],[object]) `
-            ([Func[IntPtr,object,int]]) @($nativeActivity,$workspace) (New-ClrBlock (@($issVar, $runspaceVar, $shellVar, $resultVar, $filesVar, $profileVar, $moduleShell, $profileShell, $stateShell, $startCommand) +
+            ([Func[IntPtr,object,int]]) @($nativeActivity,$shell) (New-ClrBlock (@($issVar, $runspaceVar, $shellVar, $resultVar, $filesVar, $profileVar, $moduleShell, $profileShell, $stateShell, $startCommand) +
                 $(if ($Startup -eq 'ConsoleHost') { @($appDirVar, $userDirVar, $markerVar) } else { @() })) @($try))
         # RunPowerShell returns the HResult of any exception, and the native
         # host logs it. Report the underlying error inside its own try so the
@@ -3516,7 +3516,7 @@ function New-ManagedHostAssemblyBytes {
             (& $setPrivateDirectory 'TMPDIR' $privateCache 'tmp'),
             (& $setPrivateDirectory 'XDG_CACHE_HOME' $privateCache 'xdg'))
         $initial = [Linq.Expressions.Expression]::Variable([object], 'initial')
-        $ready = if ($WorkspaceType) { & $mark 'WORKSPACE PSC opened before Run' }
+        $ready = if ($ShellType) { & $mark 'SHELL PSC opened before Run' }
                  else { [Linq.Expressions.Expression]::Empty() }
         $start = $run
         $peerMark = 'PEERS REGISTERED 2'
@@ -3535,7 +3535,7 @@ function New-ManagedHostAssemblyBytes {
                 $initializeEnvironment,
                 (New-StaticCall $bindPeers @($nativeActivity)),
                 (& $mark $peerMark),
-                (New-ClrAssign $initial $openWorkspace),
+                (New-ClrAssign $initial $openShell),
                 $ready,
                 (New-StaticCall $start @($nativeActivity,$initial)))), $catch)))
         # Gate 2a, kept as an in-process invariant: the host calls it first
@@ -3554,12 +3554,12 @@ function New-ManagedHostAssemblyBytes {
 
 function Add-GeneratedAssemblyCandidates {
     $generated = [ordered]@{}
-    $workspaceType = $null
+    $shellType = $null
     $surfaceType = $null
     if ($PscPath -and $Startup -eq 'ConsoleHost') {
-        $workspace = New-PscWorkspaceImages -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
+        $shell = New-PscShellImages -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
             -Directory ([IO.Path]::GetDirectoryName($script:ApkPath))
-        $workspaceType = $workspace.Type
+        $shellType = $shell.Type
         if ($SurfacePath) {
             $appImage = New-PscSurfaceImage (Resolve-Path -LiteralPath $PscPath).ProviderPath `
                 ([IO.Path]::GetDirectoryName($script:ApkPath)) (Resolve-Path -LiteralPath $SurfacePath).ProviderPath
@@ -3568,17 +3568,17 @@ function Add-GeneratedAssemblyCandidates {
         }
         if ($Architecture -eq 'arm64') {
             $script:BuildContext.Geometry = New-PscGeometryLibrary (Resolve-Path -LiteralPath $PscPath).ProviderPath `
-                ([IO.Path]::GetDirectoryName($script:ApkPath)) $workspace.Workspace
+                ([IO.Path]::GetDirectoryName($script:ApkPath)) $shell.Shell
         }
-        $generated['Pwsh.Workspace.dll'] = $workspace.Workspace
-        $generated['Pwsh.Terminal.dll'] = $workspace.Terminal
+        $generated['Pwsh.Shell.dll'] = $shell.Shell
+        $generated['Pwsh.Terminal.dll'] = $shell.Terminal
         $generated['PSC.AndroidInterop.dll'] = New-PscAndroidInteropImage `
             -Compiler (Resolve-Path -LiteralPath $PscPath).ProviderPath `
             -Directory ([IO.Path]::GetDirectoryName($script:ApkPath)) -Slots $script:JniFunctionTable
         $stock=New-PscStockApps (Resolve-Path -LiteralPath $PscPath).ProviderPath ([IO.Path]::GetDirectoryName($script:ApkPath))
         foreach ($entry in $stock.GetEnumerator()) { $generated.Add($entry.Key,$entry.Value) }
     }
-    $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -WorkspaceType $workspaceType -SurfaceType $surfaceType
+    $generated["$($script:ManagedNamespace).dll"] = New-ManagedHostAssemblyBytes -ShellType $shellType -SurfaceType $surfaceType
     foreach ($item in $generated.GetEnumerator()) {
         $script:BuildContext.PayloadCandidates.Add([pscustomobject]@{
             Name = $item.Key
@@ -3600,7 +3600,7 @@ function Invoke-SelectionStep {
         throw "Payload '$Payload' is not built yet. Only Minimal is."
     }
     $manifest = @(Get-MinimalAssemblyManifest)
-    if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Workspace.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll','PowerPad.Document.dll','Pwsh.Stock.Cube.dll' }
+    if ($PscPath -and $Startup -eq 'ConsoleHost') { $manifest += 'Pwsh.Shell.dll','Pwsh.Terminal.dll','PSC.AndroidInterop.dll','PowerPad.Document.dll','Pwsh.Stock.Cube.dll' }
     if ($SurfacePath) { $manifest += 'Pwsh.Surface.dll' }
     Add-GeneratedAssemblyCandidates
 
@@ -8248,12 +8248,12 @@ function Get-StartupScriptAssets {
     $root = $script:RepositoryRoot
     $files = [System.Collections.Generic.List[string]]::new()
     $files.Add((Join-Path $root 'scripts/console/Start-Console.ps1'))
-    $files.Add((Join-Path $root 'scripts/console/Workspace.ps1'))
-    $files.Add((Join-Path $root 'scripts/console/ShellFunctions.ps1'))
+    $files.Add((Join-Path $root 'scripts/console/SessionInfo.ps1'))
+    $files.Add((Join-Path $root 'scripts/console/ConsoleFunctions.ps1'))
     $files.Add((Join-Path $root 'modules/Console.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleSession.psm1'))
-    $files.Add((Join-Path $root 'modules/WorkspaceProfiles.psm1'))
-    if (!$PscPath) { $files.Add((Join-Path $root 'modules/Workspace.psm1')) }
+    $files.Add((Join-Path $root 'modules/ShellProfiles.psm1'))
+    if (!$PscPath) { $files.Add((Join-Path $root 'modules/Shell.psm1')) }
     $files.Add((Join-Path $root 'modules/AndroidCanvas.psm1'))
     $files.Add((Join-Path $root 'modules/GraphicsBindings.psm1'))
     $files.Add((Join-Path $root 'modules/ConsoleNative.psm1'))
@@ -8276,8 +8276,8 @@ function Get-StartupScriptAssets {
             # The mapped assembly is already loaded before the UI runspace.
             # Do not redeclare its types in the PowerShell module.
             $text = [IO.File]::ReadAllText($path)
-            $directive = 'using module ./Workspace.psm1'
-            if (!$text.Contains($directive)) { throw 'Workspace import missing from ConsoleSession.' }
+            $directive = 'using module ./Shell.psm1'
+            if (!$text.Contains($directive)) { throw 'Shell import missing from ConsoleSession.' }
             $byName[$name] = [Text.Encoding]::UTF8.GetBytes($text.Replace($directive,''))
         }
         else { $byName[$name] = [System.IO.File]::ReadAllBytes($path) }
