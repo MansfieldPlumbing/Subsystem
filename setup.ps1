@@ -7539,8 +7539,65 @@ function New-JavaPeerDex {
     }
 }
 
+function ConvertTo-PscDexImage {
+    <#
+        Writes the plan with PSC's Dex faculty. PSC sorts its own pools; they
+        must come out as the plan's, because the plan's instructions already
+        carry its indices.
+    #>
+    param([Parameter(Mandatory)][pscustomobject] $Plan, [Parameter(Mandatory)][System.Reflection.Assembly] $Assembly)
+
+    $protoType = $Assembly.GetType('PscDexProto', $true)
+    $methodType = $Assembly.GetType('PscDexMethodRef', $true)
+    $codeType = $Assembly.GetType('PscDexCode', $true)
+    $classMethodType = $Assembly.GetType('PscDexClassMethod', $true)
+    $pool = $Assembly.GetType('PscDexPool', $true)::new()
+    $proto = @{}
+    foreach ($p in $Plan.SortedProtos) {
+        $value = $protoType::Create($p.Shorty, $p.Return, [string[]]@($p.Parameters))
+        $proto[$value.Key()] = $value
+        $pool.AddProto($value)
+    }
+    $refs = @{}
+    foreach ($m in $Plan.SortedMethods) {
+        $key = & $Plan.ProtoKey $m.Return $m.Parameters
+        $ref = $methodType::Create($m.Class, $m.Name, $proto[$key])
+        $refs[$ref.Key()] = $ref
+        $pool.AddMethod($ref)
+    }
+    foreach ($t in $Plan.SortedTypes) { $pool.AddType($t) }
+    foreach ($t in @($Plan.Interfaces)) { $pool.AddType($t) }
+    foreach ($t in $Plan.SortedStrings) { $pool.AddString($t) }
+    $pool.Seal()
+    if (($pool.SortedStrings -join "`n") -cne ($Plan.SortedStrings -join "`n")) { throw 'PSC sorted the DEX strings differently from the plan.' }
+    if (($pool.SortedTypes -join "`n") -cne ($Plan.SortedTypes -join "`n")) { throw 'PSC sorted the DEX types differently from the plan.' }
+    if ((@($pool.SortedProtos | ForEach-Object { $_.Key() }) -join "`n") -cne (@($Plan.SortedProtos | ForEach-Object { & $Plan.ProtoKey $_.Return $_.Parameters }) -join "`n")) { throw 'PSC sorted the DEX prototypes differently from the plan.' }
+    if ((@($pool.SortedMethods | ForEach-Object { $_.Key() }) -join "`n") -cne (@($Plan.SortedMethods | ForEach-Object { $_.Class + '->' + $_.Name + (& $Plan.ProtoKey $_.Return $_.Parameters) }) -join "`n")) { throw 'PSC sorted the DEX methods differently from the plan.' }
+
+    # Code items in the plan's order, then the class's methods without code.
+    $own = @($Plan.SortedMethods | Where-Object { $_.Class -ceq $Plan.SelfDescriptor })
+    $ordered = @($Plan.CodeBodies.Keys | ForEach-Object { $name = $_; $own | Where-Object { $_.Name -ceq $name } }) +
+        @($own | Where-Object { -not $Plan.CodeBodies.Contains($_.Name) })
+    $methods = [Array]::CreateInstance($classMethodType, $ordered.Count)
+    for ($i = 0; $i -lt $ordered.Count; $i++) {
+        $m = $ordered[$i]
+        $ref = $refs[$m.Class + '->' + $m.Name + (& $Plan.ProtoKey $m.Return $m.Parameters)]
+        $code = $null
+        if ($Plan.CodeBodies.Contains($m.Name)) {
+            $body = $Plan.CodeBodies[$m.Name]
+            $code = $codeType::Create([uint16]$body.Registers, [uint16]$body.Ins, [uint16]$body.Outs, [byte[]]$body.Insns)
+        }
+        $methods.SetValue($classMethodType::Create($ref, [uint32]$Plan.AccessFlags[$m.Name], [bool]($Plan.DirectMethods -ccontains $m.Name), $code), $i)
+    }
+    return , [byte[]]$Assembly.GetType('PscDexImage', $true)::Write($pool, $Plan.SelfDescriptor, [uint32]1, $Plan.BaseDescriptor, [string[]]@($Plan.Interfaces), $methods)
+}
+
 function ConvertTo-DexImage {
     param([Parameter(Mandatory)][pscustomobject] $Plan)
+
+    # PSC writes the image when -PscPath names a PSC with the Dex faculty.
+    $assembly = Get-PscFaculty -Faculty 'Dex' -Optional
+    if ($null -ne $assembly) { return (ConvertTo-PscDexImage -Plan $Plan -Assembly $assembly) }
 
     $NO_INDEX = [uint32]::MaxValue
     $stringCount = $Plan.SortedStrings.Length
@@ -8793,6 +8850,105 @@ function New-ResourceTable {
     return , $table.ToArray()
 }
 
+function ConvertTo-BinaryAxml {
+    <#
+        Android binary XML (ResourceTypes.h): RES_XML_TYPE holding the UTF-16
+        string pool, the resource map and the namespace and element chunks.
+        Strings fixes the pool and its order; a name is the index of its last
+        occurrence. Each node is a hashtable: Kind (StartNamespace,
+        EndNamespace, Start, End), Line, and Prefix and Uri, or Name and
+        Attributes. An attribute has Namespace (a uri or $null), Name, and
+        either Text (TYPE_STRING) or Type and Data. PSC's PscAxmlDocument
+        writes the document when -PscPath names a PSC with the BinaryXml
+        faculty; this serializer is the fallback.
+    #>
+    param(
+        [Parameter(Mandatory)][string[]] $Strings,
+        [AllowEmptyCollection()][uint32[]] $ResourceIds = @(),
+        [Parameter(Mandatory)][object[]] $Nodes
+    )
+
+    $assembly = Get-PscFaculty -Faculty 'BinaryXml' -Optional
+    if ($null -ne $assembly) {
+        $attributeType = $assembly.GetType('PscAxmlAttribute', $true)
+        $nodeType = $assembly.GetType('PscAxmlNode', $true)
+        $kindType = $assembly.GetType('PscAxmlNodeKind', $true)
+        $documentType = $assembly.GetType('PscAxmlDocument', $true)
+        $list = [Array]::CreateInstance($nodeType, $Nodes.Count)
+        for ($i = 0; $i -lt $Nodes.Count; $i++) {
+            $node = $Nodes[$i]
+            $converted = switch -CaseSensitive ($node['Kind']) {
+                'StartNamespace' { $nodeType::Namespace([Enum]::Parse($kindType, 'StartNamespace'), $node['Prefix'], $node['Uri'], [uint32]$node['Line']) }
+                'EndNamespace' { $nodeType::Namespace([Enum]::Parse($kindType, 'EndNamespace'), $node['Prefix'], $node['Uri'], [uint32]$node['Line']) }
+                'End' { $nodeType::End($node['Name'], [uint32]$node['Line']) }
+                'Start' {
+                    $attributes = @($node['Attributes'])
+                    $array = [Array]::CreateInstance($attributeType, $attributes.Count)
+                    for ($k = 0; $k -lt $attributes.Count; $k++) {
+                        $a = $attributes[$k]
+                        $value = if ($null -ne $a['Text']) { $attributeType::String($a['Namespace'], $a['Name'], [string]$a['Text']) }
+                                 else { $attributeType::Typed($a['Namespace'], $a['Name'], [byte]$a['Type'], [uint32]$a['Data']) }
+                        $array.SetValue($value, $k)
+                    }
+                    $nodeType::Start($node['Name'], [uint32]$node['Line'], $array)
+                }
+                default { throw "Unknown binary XML node '$($node['Kind'])'." }
+            }
+            $list.SetValue($converted, $i)
+        }
+        return , [byte[]]$documentType::Write($Strings, [uint32[]]$ResourceIds, $list)
+    }
+
+    $index = @{}
+    for ($i = 0; $i -lt $Strings.Count; $i++) { $index[$Strings[$i]] = $i }
+    $at = { param($Value) if ([string]::IsNullOrEmpty($Value)) { -1 } elseif ($index.ContainsKey($Value)) { [int]$index[$Value] } else { throw "'$Value' is not in the string pool." } }
+    $tree = [System.IO.MemoryStream]::new()
+    $w = [System.IO.BinaryWriter]::new($tree)
+    $w.Write([uint16]0x0180); $w.Write([uint16]8); $w.Write([uint32](8 + 4 * $ResourceIds.Count))
+    foreach ($id in $ResourceIds) { $w.Write([uint32]$id) }
+    foreach ($node in $Nodes) {
+        switch -CaseSensitive ($node['Kind']) {
+            { $_ -in 'StartNamespace', 'EndNamespace' } {
+                $w.Write([uint16]$(if ($_ -ceq 'StartNamespace') { 0x0100 } else { 0x0101 })); $w.Write([uint16]16); $w.Write([uint32]24)
+                $w.Write([uint32]$node['Line']); $w.Write([uint32]4294967295)
+                $w.Write([int32](& $at $node['Prefix'])); $w.Write([int32](& $at $node['Uri']))
+            }
+            'End' {
+                $w.Write([uint16]0x0103); $w.Write([uint16]16); $w.Write([uint32]24)
+                $w.Write([uint32]$node['Line']); $w.Write([uint32]4294967295)
+                $w.Write([int32]-1); $w.Write([int32](& $at $node['Name']))
+            }
+            'Start' {
+                $attributes = @($node['Attributes'])
+                $w.Write([uint16]0x0102); $w.Write([uint16]16); $w.Write([uint32](36 + 20 * $attributes.Count))
+                $w.Write([uint32]$node['Line']); $w.Write([uint32]4294967295)
+                $w.Write([int32]-1); $w.Write([int32](& $at $node['Name']))
+                $w.Write([uint16]20); $w.Write([uint16]20); $w.Write([uint16]$attributes.Count)
+                $w.Write([uint16]0); $w.Write([uint16]0); $w.Write([uint16]0)
+                foreach ($a in $attributes) {
+                    $raw = if ($null -ne $a['Text']) { & $at ([string]$a['Text']) } else { -1 }
+                    $type = if ($null -ne $a['Text']) { 0x03 } else { [byte]$a['Type'] }
+                    $data = if ($null -ne $a['Text']) { [uint32]$raw } else { [uint32]$a['Data'] }
+                    $w.Write([int32](& $at $a['Namespace'])); $w.Write([int32](& $at $a['Name'])); $w.Write([int32]$raw)
+                    $w.Write([uint16]8); $w.Write([byte]0); $w.Write([byte]$type); $w.Write([uint32]$data)
+                }
+            }
+            default { throw "Unknown binary XML node '$($node['Kind'])'." }
+        }
+    }
+    $w.Flush()
+    $body = $tree.ToArray()
+    $w.Dispose(); $tree.Dispose()
+    $pool = New-ResStringPool -Strings $Strings
+    $document = [byte[]]::new(8 + $pool.Length + $body.Length)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]0x0003), 0, $document, 0, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]8), 0, $document, 2, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$document.Length), 0, $document, 4, 4)
+    [Array]::Copy($pool, 0, $document, 8, $pool.Length)
+    [Array]::Copy($body, 0, $document, 8 + $pool.Length, $body.Length)
+    return , $document
+}
+
 function New-LauncherDrawableAxml {
     <#
         Adaptive icon or TV layer-list, sharing the pinned foreground bitmap.
@@ -8822,89 +8978,39 @@ function New-LauncherDrawableAxml {
         'layer-list',
         'item'
     )
-    $strMap = @{}
-    for ($i = 0; $i -lt $allStrings.Count; $i++) { $strMap[$allStrings[$i]] = $i }
-    function S([string]$Value) { return $strMap[$Value] }
-
-    $stringPoolChunk = New-ResStringPool -Strings $allStrings
-    $rm = [System.IO.MemoryStream]::new()
-    $w = [System.IO.BinaryWriter]::new($rm)
-    $w.Write([uint16]0x0180); $w.Write([uint16]8); $w.Write([uint32](8 + 4 * $attributeIds.Count))
-    foreach ($id in $attributeIds.Values) { $w.Write([uint32]$id) }
-    $resourceMapChunk = $rm.ToArray()
-    $w.Dispose(); $rm.Dispose()
-
-    $tree = [System.IO.MemoryStream]::new()
-    $w = [System.IO.BinaryWriter]::new($tree)
-
-    function Write-IconNamespace([uint16]$type) {
-        $w.Write($type); $w.Write([uint16]16); $w.Write([uint32]24)
-        $w.Write([uint32]1); $w.Write([uint32]4294967295)
-        $w.Write([int32](S 'android'))
-        $w.Write([int32](S 'http://schemas.android.com/apk/res/android'))
+    $nodes = [System.Collections.Generic.List[object]]::new()
+    $android = 'http://schemas.android.com/apk/res/android'
+    $item = {
+        param([string] $Name, [object[]] $Attributes, [uint32] $Line)
+        $nodes.Add(@{ Kind = 'Start'; Name = $Name; Line = $Line; Attributes = @($Attributes | ForEach-Object { @{ Namespace = $android; Name = $_.Name; Type = $_.Type; Data = $_.Data } }) })
+        $nodes.Add(@{ Kind = 'End'; Name = $Name; Line = $Line })
     }
-    function Write-IconStartElement([string]$Name, [AllowEmptyCollection()][array]$Attributes, [uint32]$Line) {
-        $w.Write([uint16]0x0102); $w.Write([uint16]16)
-        $w.Write([uint32](36 + 20 * $Attributes.Count))
-        $w.Write($Line); $w.Write([uint32]4294967295)
-        $w.Write([int32]-1); $w.Write([int32](S $Name))
-        $w.Write([uint16]20); $w.Write([uint16]20); $w.Write([uint16]$Attributes.Count)
-        $w.Write([uint16]0); $w.Write([uint16]0); $w.Write([uint16]0)
-        foreach ($attribute in $Attributes) {
-            $w.Write([int32](S 'http://schemas.android.com/apk/res/android'))
-            $w.Write([int32](S $attribute.Name))
-            $w.Write([int32]-1)
-            $w.Write([uint16]8); $w.Write([byte]0); $w.Write([byte]$attribute.Type)
-            $w.Write([uint32]$attribute.Data)
-        }
-    }
-    function Write-IconEndElement([string]$Name, [uint32]$Line) {
-        $w.Write([uint16]0x0103); $w.Write([uint16]16); $w.Write([uint32]24)
-        $w.Write($Line); $w.Write([uint32]4294967295)
-        $w.Write([int32]-1); $w.Write([int32](S $Name))
-    }
-
-    Write-IconNamespace 0x0100
+    $nodes.Add(@{ Kind = 'StartNamespace'; Prefix = 'android'; Uri = $android; Line = 1 })
     if ($Kind -eq 'TvBanner') {
         # TYPE_DIMENSION, DIP, RADIX_23p0: integer mantissa << 8 | 1
         # (ResourceTypes.h). Gravity.CENTER is 0x11 in Android's Gravity.java.
-        Write-IconStartElement 'layer-list' @() 2
-        Write-IconStartElement 'item' @(
-            [pscustomobject]@{ Name = 'height'; Type = 0x05; Data = (180 -shl 8) -bor 1 }
-            [pscustomobject]@{ Name = 'width'; Type = 0x05; Data = (320 -shl 8) -bor 1 }
-            [pscustomobject]@{ Name = 'drawable'; Type = 0x01; Data = $BackgroundResourceId }
+        $nodes.Add(@{ Kind = 'Start'; Name = 'layer-list'; Line = 2; Attributes = @() })
+        & $item 'item' @(
+            @{ Name = 'height'; Type = 0x05; Data = (180 -shl 8) -bor 1 }
+            @{ Name = 'width'; Type = 0x05; Data = (320 -shl 8) -bor 1 }
+            @{ Name = 'drawable'; Type = 0x01; Data = $BackgroundResourceId }
         ) 3
-        Write-IconEndElement 'item' 3
-        Write-IconStartElement 'item' @(
-            [pscustomobject]@{ Name = 'gravity'; Type = 0x10; Data = 0x11 }
-            [pscustomobject]@{ Name = 'height'; Type = 0x05; Data = (144 -shl 8) -bor 1 }
-            [pscustomobject]@{ Name = 'width'; Type = 0x05; Data = (144 -shl 8) -bor 1 }
-            [pscustomobject]@{ Name = 'drawable'; Type = 0x01; Data = $ForegroundResourceId }
+        & $item 'item' @(
+            @{ Name = 'gravity'; Type = 0x10; Data = 0x11 }
+            @{ Name = 'height'; Type = 0x05; Data = (144 -shl 8) -bor 1 }
+            @{ Name = 'width'; Type = 0x05; Data = (144 -shl 8) -bor 1 }
+            @{ Name = 'drawable'; Type = 0x01; Data = $ForegroundResourceId }
         ) 4
-        Write-IconEndElement 'item' 4
-        Write-IconEndElement 'layer-list' 2
+        $nodes.Add(@{ Kind = 'End'; Name = 'layer-list'; Line = 2 })
     }
     else {
-        Write-IconStartElement 'adaptive-icon' @() 2
-        Write-IconStartElement 'background' @([pscustomobject]@{ Name = 'drawable'; Type = 0x01; Data = $BackgroundResourceId }) 3
-        Write-IconEndElement 'background' 3
-        Write-IconStartElement 'foreground' @([pscustomobject]@{ Name = 'drawable'; Type = 0x01; Data = $ForegroundResourceId }) 4
-        Write-IconEndElement 'foreground' 4
-        Write-IconEndElement 'adaptive-icon' 2
+        $nodes.Add(@{ Kind = 'Start'; Name = 'adaptive-icon'; Line = 2; Attributes = @() })
+        & $item 'background' @(@{ Name = 'drawable'; Type = 0x01; Data = $BackgroundResourceId }) 3
+        & $item 'foreground' @(@{ Name = 'drawable'; Type = 0x01; Data = $ForegroundResourceId }) 4
+        $nodes.Add(@{ Kind = 'End'; Name = 'adaptive-icon'; Line = 2 })
     }
-    Write-IconNamespace 0x0101
-
-    $treeBytes = $tree.ToArray()
-    $w.Dispose(); $tree.Dispose()
-
-    $document = [System.IO.MemoryStream]::new()
-    $w = [System.IO.BinaryWriter]::new($document)
-    $size = 8 + $stringPoolChunk.Length + $resourceMapChunk.Length + $treeBytes.Length
-    $w.Write([uint16]0x0003); $w.Write([uint16]8); $w.Write([uint32]$size)
-    $w.Write($stringPoolChunk); $w.Write($resourceMapChunk); $w.Write($treeBytes)
-    $w.Flush()
-    $bytes = $document.ToArray()
-    $w.Dispose(); $document.Dispose()
+    $nodes.Add(@{ Kind = 'EndNamespace'; Prefix = 'android'; Uri = $android; Line = 1 })
+    $bytes = ConvertTo-BinaryAxml -Strings $allStrings -ResourceIds ([uint32[]]@($attributeIds.Values)) -Nodes $nodes.ToArray()
     $report = Test-BinaryAxml -Document $bytes
     $checkedIds = Assert-ManifestAttributeIds -Report $report
     if ($Kind -eq 'TvBanner') {
@@ -9023,144 +9129,16 @@ function New-BinaryAxmlManifest {
     $otherStrings += @('android.app.lib_name', $NativeLibraryName)
 
     $allStrings = $attrNames + $otherStrings
-    $strMap = @{}
-    for ($i = 0; $i -lt $allStrings.Count; $i++) {
-        $strMap[$allStrings[$i]] = $i
-    }
-
-    function S([string]$val) { return $strMap[$val] }
-
-    # 2. Build StringPool Chunk
-    $spDataMs = [System.IO.MemoryStream]::new()
-    $spDataBw = [System.IO.BinaryWriter]::new($spDataMs)
-    $strOffsets = [System.Collections.Generic.List[uint32]]::new()
-
-    foreach ($s in $allStrings) {
-        $strOffsets.Add([uint32]$spDataMs.Position)
-        $chars = [System.Text.Encoding]::Unicode.GetBytes($s)
-        $spDataBw.Write([uint16]($chars.Length / 2))
-        Write-ByteSpan -Writer $spDataBw -Bytes $chars
-        $spDataBw.Write([uint16]0)
-    }
-    $rawStrBytes = $spDataMs.ToArray()
-    $spDataBw.Dispose(); $spDataMs.Dispose()
-
-    $padLen = (4 - ($rawStrBytes.Length % 4)) % 4
-    if ($padLen -gt 0) {
-        # + on two arrays yields object[]; the cast keeps it byte[].
-        $rawStrBytes = [byte[]]($rawStrBytes + [byte[]]::new($padLen))
-    }
-
-    $strPoolHdrSize = 28
-    $offsetTableSize = $allStrings.Count * 4
-    $stringsStart = $strPoolHdrSize + $offsetTableSize
-    $strPoolTotalSize = $stringsStart + $rawStrBytes.Length
-
-    $spMs = [System.IO.MemoryStream]::new()
-    $spBw = [System.IO.BinaryWriter]::new($spMs)
-    $spBw.Write([uint16]0x0001)
-    $spBw.Write([uint16]$strPoolHdrSize)
-    $spBw.Write([uint32]$strPoolTotalSize)
-    $spBw.Write([uint32]$allStrings.Count)
-    $spBw.Write([uint32]0)
-    $spBw.Write([uint32]0)
-    $spBw.Write([uint32]$stringsStart)
-    $spBw.Write([uint32]0)
-    foreach ($off in $strOffsets) { $spBw.Write([uint32]$off) }
-    Write-ByteSpan -Writer $spBw -Bytes $rawStrBytes
-    $stringPoolChunk = $spMs.ToArray()
-    $spBw.Dispose(); $spMs.Dispose()
-
-    # 3. Build ResourceMap Chunk
-    $rmMs = [System.IO.MemoryStream]::new()
-    $rmBw = [System.IO.BinaryWriter]::new($rmMs)
-    $rmTotalSize = 8 + ($resIds.Count * 4)
-    $rmBw.Write([uint16]0x0180)
-    $rmBw.Write([uint16]8)
-    $rmBw.Write([uint32]$rmTotalSize)
-    foreach ($rid in $resIds) { $rmBw.Write([uint32]$rid) }
-    $resourceMapChunk = $rmMs.ToArray()
-    $rmBw.Dispose(); $rmMs.Dispose()
-
-    # 4. Build XML Tree Elements
-    $xmlMs = [System.IO.MemoryStream]::new()
-    $xmlBw = [System.IO.BinaryWriter]::new($xmlMs)
-
-    function Write-StartNs([string]$prefix, [string]$uri, [int]$line) {
-        $xmlBw.Write([uint16]0x0100)
-        $xmlBw.Write([uint16]16)
-        $xmlBw.Write([uint32]24)
-        $xmlBw.Write([uint32]$line)
-        $xmlBw.Write([uint32]4294967295)
-        $xmlBw.Write([int32](S $prefix))
-        $xmlBw.Write([int32](S $uri))
-    }
-
-    function Write-EndNs([string]$prefix, [string]$uri, [int]$line) {
-        $xmlBw.Write([uint16]0x0101)
-        $xmlBw.Write([uint16]16)
-        $xmlBw.Write([uint32]24)
-        $xmlBw.Write([uint32]$line)
-        $xmlBw.Write([uint32]4294967295)
-        $xmlBw.Write([int32](S $prefix))
-        $xmlBw.Write([int32](S $uri))
-    }
-
-    function Write-StartElem([string]$name, [array]$attrs, [int]$line) {
-        $attrSize = 20
-        $attrCount = $attrs.Count
-        $totalChunkSize = 36 + ($attrCount * $attrSize)
-        $xmlBw.Write([uint16]0x0102)
-        $xmlBw.Write([uint16]16)
-        $xmlBw.Write([uint32]$totalChunkSize)
-        $xmlBw.Write([uint32]$line)
-        $xmlBw.Write([uint32]4294967295)
-        $xmlBw.Write([int32]-1)
-        $xmlBw.Write([int32](S $name))
-        $xmlBw.Write([uint16]0x0014)
-        $xmlBw.Write([uint16]0x0014)
-        $xmlBw.Write([uint16]$attrCount)
-        $xmlBw.Write([uint16]0)
-        $xmlBw.Write([uint16]0)
-        $xmlBw.Write([uint16]0)
-
-        foreach ($at in $attrs) {
-            $nsIdx = if ($at.HasNs) { S 'http://schemas.android.com/apk/res/android' } else { -1 }
-            $nameIdx = S $at.Name
-            $xmlBw.Write([int32]$nsIdx)
-            $xmlBw.Write([int32]$nameIdx)
-            $xmlBw.Write([int32]$at.RawVal)
-            $xmlBw.Write([uint16]8)
-            $xmlBw.Write([byte]0)
-            $xmlBw.Write([byte]$at.DataType)
-            $xmlBw.Write([uint32]$at.Data)
-        }
-    }
-
-    function Write-EndElem([string]$name, [int]$line) {
-        $xmlBw.Write([uint16]0x0103)
-        $xmlBw.Write([uint16]16)
-        $xmlBw.Write([uint32]24)
-        $xmlBw.Write([uint32]$line)
-        $xmlBw.Write([uint32]4294967295)
-        $xmlBw.Write([int32]-1)
-        $xmlBw.Write([int32](S $name))
-    }
-
-    function Attr-Ref([string]$name, [uint32]$resVal) {
-        [PSCustomObject]@{ HasNs = $true; Name = $name; RawVal = -1; DataType = 0x01; Data = $resVal }
-    }
-    function Attr-String([string]$name, [string]$strVal, [bool]$hasNs = $true) {
-        $sIdx = S $strVal
-        [PSCustomObject]@{ HasNs = $hasNs; Name = $name; RawVal = $sIdx; DataType = 0x03; Data = [uint32]$sIdx }
-    }
-    function Attr-IntDec([string]$name, [int]$intVal, [bool]$hasNs = $true) {
-        [PSCustomObject]@{ HasNs = $hasNs; Name = $name; RawVal = -1; DataType = 0x10; Data = [uint32]$intVal }
-    }
-    function Attr-Bool([string]$name, [bool]$boolVal) {
-        $bData = if ($boolVal) { [uint32]4294967295 } else { [uint32]0 }
-        [PSCustomObject]@{ HasNs = $true; Name = $name; RawVal = -1; DataType = 0x12; Data = $bData }
-    }
+    $android = 'http://schemas.android.com/apk/res/android'
+    $nodes = [System.Collections.Generic.List[object]]::new()
+    function Write-StartNs([string]$prefix, [string]$uri, [int]$line) { $nodes.Add(@{ Kind = 'StartNamespace'; Prefix = $prefix; Uri = $uri; Line = $line }) }
+    function Write-EndNs([string]$prefix, [string]$uri, [int]$line) { $nodes.Add(@{ Kind = 'EndNamespace'; Prefix = $prefix; Uri = $uri; Line = $line }) }
+    function Write-StartElem([string]$name, [array]$attrs, [int]$line) { $nodes.Add(@{ Kind = 'Start'; Name = $name; Line = $line; Attributes = @($attrs) }) }
+    function Write-EndElem([string]$name, [int]$line) { $nodes.Add(@{ Kind = 'End'; Name = $name; Line = $line }) }
+    function Attr-Ref([string]$name, [uint32]$resVal) { @{ Namespace = $android; Name = $name; Type = 0x01; Data = $resVal } }
+    function Attr-String([string]$name, [string]$strVal, [bool]$hasNs = $true) { @{ Namespace = $(if ($hasNs) { $android } else { $null }); Name = $name; Text = $strVal } }
+    function Attr-IntDec([string]$name, [int]$intVal, [bool]$hasNs = $true) { @{ Namespace = $(if ($hasNs) { $android } else { $null }); Name = $name; Type = 0x10; Data = [uint32]$intVal } }
+    function Attr-Bool([string]$name, [bool]$boolVal) { @{ Namespace = $android; Name = $name; Type = 0x12; Data = $(if ($boolVal) { [uint32]4294967295 } else { [uint32]0 }) } }
 
     Write-StartNs 'android' 'http://schemas.android.com/apk/res/android' 8
 
@@ -9272,22 +9250,7 @@ function New-BinaryAxmlManifest {
     Write-EndElem 'manifest' 8
     Write-EndNs 'android' 'http://schemas.android.com/apk/res/android' 8
 
-    $xmlTreeBytes = $xmlMs.ToArray()
-    $xmlBw.Dispose(); $xmlMs.Dispose()
-
-    $totalFileSize = 8 + $stringPoolChunk.Length + $resourceMapChunk.Length + $xmlTreeBytes.Length
-    $docMs = [System.IO.MemoryStream]::new()
-    $docBw = [System.IO.BinaryWriter]::new($docMs)
-    $docBw.Write([uint16]0x0003)
-    $docBw.Write([uint16]8)
-    $docBw.Write([uint32]$totalFileSize)
-    Write-ByteSpan -Writer $docBw -Bytes $stringPoolChunk
-    Write-ByteSpan -Writer $docBw -Bytes $resourceMapChunk
-    Write-ByteSpan -Writer $docBw -Bytes $xmlTreeBytes
-    $docBytes = $docMs.ToArray()
-    $docBw.Dispose(); $docMs.Dispose()
-
-    return ,$docBytes
+    return , (ConvertTo-BinaryAxml -Strings $allStrings -ResourceIds ([uint32[]]$resIds) -Nodes $nodes.ToArray())
 }
 
 function Get-ResourceChunkConstants {
