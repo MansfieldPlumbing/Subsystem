@@ -8,7 +8,7 @@ Java peer byte for byte.
 setup.ps1 describes the manifest as binary XML nodes and the Java peer as a DEX
 plan; ConvertTo-BinaryAxml and ConvertTo-DexImage hand them to PSC's BinaryXml
 and Dex faculties when -PscPath names a PSC that has them. This test writes
-each manifest variant (debuggable or not) and each peer variant (plain,
+each manifest variant (debuggable or not, with and without a speech service) and each peer variant (plain,
 SettingsFirst, SettingsFirst with a Surface) once with the local writers and
 once with PSC, wants the same bytes, and has Test-JavaPeerDex read every DEX
 back. Nothing is written to disk.
@@ -33,7 +33,7 @@ foreach ($name in 'Get-PscFaculty', 'New-ResStringPool', 'ConvertTo-BinaryAxml',
     if ($definition.Count -ne 1) { throw "setup.ps1 defines $name $($definition.Count) times; exactly one is required." }
     . ([scriptblock]::Create($definition[0].Extent.Text))
 }
-$script:PscApi = $null; $script:PscDocument = $null; $script:PscFaculties = $null
+$script:SpeechServiceClass = 'SpeechService'; $script:PscApi = $null; $script:PscDocument = $null; $script:PscFaculties = $null
 
 function Invoke-Both([scriptblock] $Make) {
     $PscPath = $null; $local = [byte[]](& $Make)
@@ -42,13 +42,14 @@ function Invoke-Both([scriptblock] $Make) {
 }
 
 $failures = 0
-foreach ($debuggable in $false, $true) {
-    $Debuggable = $debuggable
+foreach ($case in @($false, ''), @($true, ''), @($true, 'Kokoroku')) {
+    $debuggable, $speech = $case
+    $script:BuildContext = @{}; if ($speech) { $script:BuildContext.Speech = $speech }
     try {
         $pair = Invoke-Both { New-BinaryAxmlManifest -PackageName 'dev.mansfieldplumbing.pwsh.preview' -ActivityClassName 'MainActivity' -ActivityLabel 'Pwsh Preview' -MinSdkVersion 26 }
         if ([Convert]::ToHexString($pair[0]) -cne [Convert]::ToHexString($pair[1])) { throw 'PSC and setup.ps1 wrote different manifests.' }
-        Write-Host ('[PASS] manifest, debuggable {0}: {1} identical bytes' -f $debuggable, $pair[1].Length)
-    } catch { $failures++; Write-Host "[FAIL] manifest, debuggable ${debuggable}: $($_.Exception.Message)" }
+        Write-Host ('[PASS] manifest, debuggable {0}, speech {1}: {2} identical bytes' -f $debuggable, [bool]$speech, $pair[1].Length)
+    } catch { $failures++; Write-Host "[FAIL] manifest, debuggable ${debuggable}, speech $([bool]$speech): $($_.Exception.Message)" }
 }
 $descriptor = 'Ldev/mansfieldplumbing/pwsh/preview/MainActivity;'
 foreach ($variant in 'plain', 'SettingsFirst', 'SettingsFirst+Surface') {
