@@ -53,7 +53,7 @@ class SettingsTab : ShellTab {
 
     # Shared with Show-ShellSettings. Keep card order, actions and
     # colors together across the Canvas and pre-runspace presentations.
-    [string[]] $Labels = @('Text size','Syntax highlighting','Scroll boundary sound','Touch vibration','IME composition')
+    [string[]] $Labels = @('Text size','Syntax highlighting','Scroll boundary sound','Touch vibration','Edit text before sending')
     [string[]] $Sections = @('Appearance','Feedback')
     [int] $CardColor = 0xff303030
     [int] $PageColor = 0xff202020
@@ -117,7 +117,7 @@ class SettingsTab : ShellTab {
         $this.Caption = 'Settings'
         $this.Cards = [SettingCard[]]@(
             [SettingCard]::new(0,6,'Zoom',$this.Labels[0],'Tap the value to reset'),
-            [SettingCard]::new(2,20,'Palette','Interface accent','Tabs and controls'),
+            [SettingCard]::new(2,20,'Palette','Accent color','Tabs and controls'),
             [SettingCard]::new(0,1,'Toggle',$this.Labels[1],'Color PowerShell commands'),
             [SettingCard]::new(1,4,'Toggle',$this.Labels[4],'Compose text before sending'),
             [SettingCard]::new(1,3,'Toggle',$this.Labels[3],'Feedback for gestures'),
@@ -126,7 +126,7 @@ class SettingsTab : ShellTab {
             [SettingCard]::new(2,12,'Toggle','Insert after current tab','Keep related sessions together'),
             [SettingCard]::new(2,13,'Toggle','Activity indicators','Mark completed background jobs'),
             [SettingCard]::new(3,30,'Choice','Default profile','New tab and startup'),
-            [SettingCard]::new(3,31,'Choice','Edit profile','Defaults apply to all'),
+            [SettingCard]::new(3,31,'Choice','Colors for','Every profile'),
             [SettingCard]::new(3,32,'Choice','Color scheme','Terminal palette'),
             [SettingCard]::new(3,33,'Choice','Syntax theme','PowerShell tokens'))
         $this.BaseCards = $this.Cards

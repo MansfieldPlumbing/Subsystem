@@ -495,9 +495,16 @@ profile once if present. Files and process state are shared.
 ### Profiles and defaults
 
 In Settings, **Default profile** chooses the initial console session and the
-plus button. **Edit profile** chooses whose appearance you are changing.
-Choose Defaults to edit inherited preferences. Select a named profile and
-choose Inherit to remove an override. The ANSI colors come from
+plus button. **Colors for** chooses whose colors you are changing. **All
+profiles** changes every profile that has no color choice of its own, and the
+line under the card names any that keep their own. Select a named profile and
+choose **Same as all profiles** to remove its own choice.
+
+A profile can declare its own settings in a `Settings` function in its
+`Profile.ps1`. A `-Command` parameter there is the profile's startup command:
+it runs after the profile, as PowerShell source, so its quoting and argument
+boundaries stay as written. Set it with
+`Set-ShellSetting 'Profile Dev' "-Command 'Set-Location ~/src'"`. The ANSI colors come from
 PowerPadColorScheme.TerminalDefaults. PowerShell tokens use the independent
 PowerPad syntax palette, with truecolor SGR in the transcript. Previously
 submitted truecolor text keeps its colors. These settings affect the console,
