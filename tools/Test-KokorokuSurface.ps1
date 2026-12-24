@@ -383,3 +383,88 @@ $link.Fail(0,'ignored'); Assert-That ($link.Failure -eq '') 'A stale failure was
 [void](Show-Frame 'failed')
 Assert-That (!$link.Active) 'A failed request stayed open'
 'PASS failures end the request and are shown'
+
+# What Android's speech service asks for, from its own thread, with no screen.
+$surface = $app.GetType()
+$link.SetVoices([string[]]@('af_heart','bf_emma'),[string[]]@('Heart','Emma'))
+$link.Stop(); while ($link.Take(0)) { }
+# Speaks samples for another app. $Take is Android's buffer in bytes.
+function Invoke-Service([float[]] $Samples,[int] $Rate=100,[int] $Pitch=100,[int] $Take=8192,[string] $Voice='') {
+    $id = $surface::SpeechBegin('Private words',$Voice,$Rate,$Pitch)
+    $script:asked = $link.Take(0)
+    Assert-That ($id -gt 0 -and $asked.Id -eq $id -and $asked.Service) 'The request did not reach the generator'
+    $all = [IO.MemoryStream]::new(); $bytes = [byte[]]::new($Take); $sent = 0
+    while ($true) {
+        if ($sent -lt $Samples.Length) {
+            $sent += $link.Offer($id,$Samples,$sent,[Math]::Min(7001,$Samples.Length-$sent),0)
+            if ($sent -eq $Samples.Length) { $link.Finish($id) }
+        }
+        $count = $surface::SpeechRead($id,$bytes)
+        if ($count -lt 0) { break }
+        $all.Write($bytes,0,$count)
+    }
+    Assert-That ($count -eq -1 -and !$link.Active) "The speech ended with $count"
+    $heard = [int16[]]::new($all.Length/2); [Buffer]::BlockCopy($all.ToArray(),0,$heard,0,$all.Length)
+    return ,$heard
+}
+# The strongest tone between 100 and 1200 Hz, away from both ends.
+function Get-Tone([int16[]] $Heard) {
+    $best = 0; $top = 0.0; $from = 2400; $count = [Math]::Min(4800,$Heard.Length-4800)
+    foreach ($hz in 100..1200) {
+        if ($hz % 5) { continue }
+        $a = $b = 0.0; $turn = 2*[Math]::PI*$hz/24000
+        for ($i=0; $i -lt $count; $i+=4) { $a += $Heard[$from+$i]*[Math]::Cos($turn*$i); $b += $Heard[$from+$i]*[Math]::Sin($turn*$i) }
+        if ($a*$a+$b*$b -gt $top) { $top = $a*$a+$b*$b; $best = $hz }
+    }
+    return $best
+}
+$tone = New-Tone 60000
+$plain = Invoke-Service $tone
+$expected = [int16[]]@($tone | ForEach-Object { [Math]::Round([double]$_*32767) })
+Assert-That ([Linq.Enumerable]::SequenceEqual($plain,$expected)) 'Speech for another app is not the generator''s, sample for sample'
+Assert-That ($app.ReadAudioPcm16($buffer,2048) -eq 0) 'The app also played it'
+foreach ($case in @(200,100,440),@(50,100,440),@(100,150,660),@(100,50,220),@(130,80,350),@(150,150,660)) {
+    $heard = Invoke-Service $tone $case[0] $case[1] 3000
+    $wanted = 60000*100/$case[0]; $pitch = Get-Tone $heard
+    Assert-That ([Math]::Abs($heard.Length-$wanted) -le 2) "Speed $($case[0]) and pitch $($case[1]) gave $($heard.Length) samples, not $wanted"
+    Assert-That ([Math]::Abs($pitch-$case[2]) -le 5) "Speed $($case[0]) and pitch $($case[1]) sounded at $pitch Hz, not $($case[2])"
+    # A steady tone stays one: no holes or clicks where the pieces join.
+    $loud = [double[]]@(for ($at=1200; $at+480 -lt $heard.Length-1200; $at+=480) { $sum = 0.0; for ($i=0; $i -lt 480; $i++) { $sum += [double]$heard[$at+$i]*$heard[$at+$i] }; [Math]::Sqrt($sum/480) })
+    $spread = $loud | Measure-Object -Minimum -Maximum
+    Assert-That ($spread.Minimum -gt 0.9*$spread.Maximum) "Speed $($case[0]) and pitch $($case[1]) made the tone waver: $($spread.Minimum) to $($spread.Maximum)"
+}
+'PASS another app gets the generator''s samples exactly, and speed and pitch each change only what they name'
+
+[void](Invoke-Service $tone 100 100 8192 'bf_emma'); Assert-That ($asked.Voice -ceq 'bf_emma') 'The other app''s voice was not used'
+[void](Invoke-Service $tone 100 100 8192 'nobody'); Assert-That ($asked.Voice -ceq $surface::SpeechVoice()) 'An unknown voice did not fall back to the chosen one'
+Assert-That (($surface::SpeechVoices() -join ',') -ceq 'af_heart,bf_emma' -and $surface::SpeechLocale('bf_emma') -ceq 'en-GB' -and $surface::SpeechLocale('af_heart') -ceq 'en-US') 'The voices were listed wrong'
+$bytes = [byte[]]::new(8192)
+$id = $surface::SpeechBegin('Private words','',100,100); $request = $link.Take(0)
+[void]$link.Offer($id,$tone,0,5000,0); Assert-That ($surface::SpeechRead($id,$bytes) -eq 8192) 'The first samples did not come'
+[void](Show-Frame 'service'); Assert-That ($app.ReadAudioPcm16($buffer,2048) -eq 0) 'The app played what another app asked for'
+[void]$link.Say('The app is next.'); Assert-That ($surface::SpeechRead($id,$bytes) -eq -2 -and !$link.IsWanted($id)) 'Two requests spoke at once'
+$surface::SpeechEnd($id); Assert-That $link.Active 'Ending an old request stopped the new one'
+$id = $surface::SpeechBegin('Private words','',100,100); [void]$link.Take(0); $surface::SpeechEnd($id)
+Assert-That (!$link.IsWanted($id) -and $surface::SpeechRead($id,$bytes) -eq -2) 'Another app could not stop'
+$id = $surface::SpeechBegin('Private words','',100,100); [void]$link.Take(0); $link.Fail($id,'No sound for Private words')
+Assert-That ($link.Failure -cnotmatch 'Private' -and $surface::SpeechRead($id,$bytes) -eq -2) 'Another app''s words were shown'
+[void]$link.Say('x'); Assert-That (($link.Results -join "`n") -cmatch 'another app' -and ($link.Results -join "`n") -cnotmatch 'Private') 'Another app''s words were kept'
+$link.Stop(); $link.Detach(); Assert-That ($surface::SpeechBegin('Private words','',100,100) -eq 0) 'Speech began without a generator'
+'PASS one request at a time, the newest first; another app''s words are never shown or kept'
+
+# One opens the generator. The choice is there at the next start, before it is open.
+Assert-That ($link.Claim() -and !$link.Claim()) 'Two could open the generator'
+$app.Answer('ready',''); Assert-That ((@(while ($want = $app.Request()) { $want }) -join ',') -cnotmatch 'run') 'The app opened a second generator'
+$link.Release(); Assert-That ($app.Request() -ceq "run`nStart-KokorokuLive") 'The app did not open the generator'
+$folder = [IO.Directory]::CreateTempSubdirectory('subsystem-voices-'); $kept = Join-Path $folder.FullName 'voices.txt'
+try {
+    $link.Recall($kept); $link.Choose(1)
+    $next = [Activator]::CreateInstance($linkType); $next.Recall($kept)
+    Assert-That (($next.VoiceIds -join ',') -ceq 'af_heart,bf_emma' -and ($next.VoiceNames -join ',') -ceq 'Heart,Emma' -and $next.Chosen -eq 1) 'The choice was lost'
+    foreach ($bad in '','one line',"x`ny",'a',"a`n`tb") {
+        [IO.File]::WriteAllText($kept,$bad); $next = [Activator]::CreateInstance($linkType); $next.Recall($kept)
+        Assert-That (($next.VoiceIds -join ',') -ceq 'af_heart') 'A broken file was believed'
+    }
+}
+finally { $folder.Delete($true) }
+'PASS only one generator is opened, and the chosen voice is kept between starts'

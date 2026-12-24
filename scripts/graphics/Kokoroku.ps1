@@ -17,6 +17,9 @@ class KokorokuRequest {
     [bool] $Silent
     # The samples go to a sound file as they arrive.
     [bool] $Filed
+    # Another app asked, through Android. KokorokuSpeech takes the samples, and
+    # the text is not shown here.
+    [bool] $Service
 }
 
 class KokorokuLink {
@@ -38,6 +41,12 @@ class KokorokuLink {
     [int] $Chosen
     [string] $About
     [string] $Facts
+    # Where the voices and the choice are kept between starts, or empty.
+    [string] $VoiceFile
+    # Somebody is opening the generator or has it open. Only one can.
+    [bool] $Claimed
+    # The app's screen has been there, and wants the generator to stay.
+    [bool] $Opened
 
     # Results of finished requests, newest last. Never any text they spoke.
     [Collections.Generic.List[string]] $Results
@@ -94,6 +103,55 @@ class KokorokuLink {
         $this.Ring = [float[]]::new(12*24000)
         $this.Lows = [float[]]::new(2048)
         $this.Highs = [float[]]::new(2048)
+        $this.VoiceFile = ''
+        [string] $scripts = [Environment]::GetEnvironmentVariable('PWSH_USER_SCRIPTS')
+        if (![string]::IsNullOrEmpty($scripts)) { $this.Recall([IO.Path]::Combine([IO.Path]::GetDirectoryName([IO.Path]::TrimEndingDirectorySeparator($scripts)),'kokoroku-voices.txt')) }
+    }
+
+    # The voices of the last generator, so that they can be listed and chosen
+    # before this one is open. The first line is the chosen id, then an id, a tab
+    # and a name on each. A file that cannot be read counts as none.
+    [void] Recall([string] $File) {
+        $this.VoiceFile = $File
+        [string[]] $kept = [string[]]@()
+        try { if ([IO.File]::Exists($File)) { $kept = [IO.File]::ReadAllLines($File) } }
+        catch { return }
+        if ($kept.Length -lt 2) { return }
+        [string[]] $ids = [string[]]::new($kept.Length-1)
+        [string[]] $names = [string[]]::new($kept.Length-1)
+        for ([int] $i=0;$i -lt $ids.Length;$i++) {
+            [int] $tab = $kept[$i+1].IndexOf([char]9)
+            if ($tab -lt 1 -or $tab -eq $kept[$i+1].Length-1) { return }
+            $ids[$i] = $kept[$i+1].Substring(0,$tab)
+            $names[$i] = $kept[$i+1].Substring($tab+1)
+        }
+        $this.VoiceIds = $ids
+        $this.VoiceNames = $names
+        $this.Chosen = [Math]::Max(0,[Array]::IndexOf[string]($ids,$kept[0]))
+    }
+
+    [void] Remember() {
+        if ($this.VoiceFile.Length -eq 0) { return }
+        [string[]] $lines = [string[]]::new($this.VoiceIds.Length+1)
+        $lines[0] = $this.VoiceIds[$this.Chosen]
+        for ([int] $i=0;$i -lt $this.VoiceIds.Length;$i++) { $lines[$i+1] = [string]::Join([string][char]9,[string[]]@($this.VoiceIds[$i],$this.VoiceNames[$i])) }
+        # Losing the choice at the next start is no reason to stop speaking now.
+        try {
+            [string] $fresh = [IO.Path]::ChangeExtension($this.VoiceFile,'new')
+            [IO.File]::WriteAllLines($fresh,$lines)
+            [IO.File]::Move($fresh,$this.VoiceFile,$true)
+        }
+        catch { return }
+    }
+
+    [void] Choose([int] $Index) {
+        [Threading.Monitor]::Enter($this.Gate)
+        try {
+            if ($Index -lt 0 -or $Index -ge $this.VoiceIds.Length -or $Index -eq $this.Chosen) { return }
+            $this.Chosen = $Index
+            $this.Remember()
+        }
+        finally { [Threading.Monitor]::Exit($this.Gate) }
     }
 
     static [double] Milliseconds([long] $From,[long] $To) {
@@ -101,6 +159,23 @@ class KokorokuLink {
     }
 
     # ---- Generator side: call these from the generator's own thread.
+
+    # True for the one that may open the generator, until it calls Release.
+    [bool] Claim() {
+        [Threading.Monitor]::Enter($this.Gate)
+        try {
+            if ($this.Claimed -or $this.Generator.Length -gt 0) { return $false }
+            $this.Claimed = $true
+            return $true
+        }
+        finally { [Threading.Monitor]::Exit($this.Gate) }
+    }
+
+    [void] Release() {
+        [Threading.Monitor]::Enter($this.Gate)
+        try { $this.Claimed = $false }
+        finally { [Threading.Monitor]::Exit($this.Gate) }
+    }
 
     [void] Attach([string] $Name) {
         [Threading.Monitor]::Enter($this.Gate)
@@ -130,6 +205,7 @@ class KokorokuLink {
             $this.VoiceIds = $Ids
             $this.VoiceNames = $Names
             $this.Chosen = [Math]::Max(0,[Array]::IndexOf[string]($Ids,$kept))
+            $this.Remember()
         }
         finally { [Threading.Monitor]::Exit($this.Gate) }
     }
@@ -225,6 +301,7 @@ class KokorokuLink {
             $this.Written += $take
             if ($silent) { $this.Released = $this.Written }
             $this.LastArrivalAt = [Diagnostics.Stopwatch]::GetTimestamp()
+            if ($this.Request.Service) { [Threading.Monitor]::PulseAll($this.Gate) }
             return $take
         }
         finally { [Threading.Monitor]::Exit($this.Gate) }
@@ -254,6 +331,7 @@ class KokorokuLink {
             $this.Ended = $true
             $this.CloseFile()
             if ($this.Request.Silent -or $this.Written -eq 0) { $this.Active = $false }
+            [Threading.Monitor]::PulseAll($this.Gate)
         }
         finally { [Threading.Monitor]::Exit($this.Gate) }
     }
@@ -263,8 +341,10 @@ class KokorokuLink {
         try {
             if (!$this.Owns($Id)) { return }
             $this.Failure = $Message
+            if ($this.Request.Service) { $this.Failure = [KokorokuLink]::Scrub($Message,$this.Request.Text) }
             $this.Active = $false
             $this.CloseFile()
+            [Threading.Monitor]::PulseAll($this.Gate)
         }
         finally { [Threading.Monitor]::Exit($this.Gate) }
     }
@@ -423,6 +503,7 @@ class KokorokuLink {
         [string] $kind = 'Speech'
         if ($this.Request.Silent) { $kind = 'Speed test' }
         if ($this.Request.Filed) { $kind = 'Saved audio' }
+        if ($this.Request.Service) { $kind = 'Speech for another app' }
         [string] $line = $kind+', voice '+$this.Request.Voice+', '+$this.Request.Text.Length.ToString([Globalization.CultureInfo]::InvariantCulture)+' characters'
         if ($this.Written -gt 0L) {
             [double] $speech = $this.Written/[double][KokorokuLink]::Rate
@@ -557,7 +638,7 @@ class KokorokuPlayer {
     [int] Read([KokorokuLink] $Link,[short[]] $Target,[int] $MaxFrames) {
         [Threading.Monitor]::Enter($Link.Gate)
         try {
-            if (!$Link.Active -or $Link.Request.Silent) { return 0 }
+            if (!$Link.Active -or $Link.Request.Silent -or $Link.Request.Service) { return 0 }
             if ($this.Id -ne $Link.Request.Id) {
                 $this.Id = $Link.Request.Id
                 $this.Position = 0L
@@ -618,6 +699,283 @@ class KokorokuPlayer {
             }
             return $frames
         }
+        finally { [Threading.Monitor]::Exit($Link.Gate) }
+    }
+}
+
+# Samples that are read in order and dropped once they are behind.
+class KokorokuTrack {
+    [float[]] $Data
+    [int] $Count
+
+    KokorokuTrack() { $this.Data = [float[]]::new(8192) }
+
+    [void] Need([int] $More) {
+        if ($this.Count+$More -le $this.Data.Length) { return }
+        [float[]] $larger = [float[]]::new([Math]::Max(2*$this.Data.Length,$this.Count+$More))
+        [Array]::Copy($this.Data,$larger,$this.Count)
+        $this.Data = $larger
+    }
+
+    [void] Add([float] $Value) {
+        $this.Need(1)
+        $this.Data[$this.Count] = $Value
+        $this.Count++
+    }
+
+    [void] Drop([int] $From) {
+        if ($From -le 0) { return }
+        $this.Count -= $From
+        [Array]::Copy($this.Data,$From,$this.Data,0,$this.Count)
+    }
+}
+
+# Speed and pitch, as Android's percentages. At 100 and 100 the samples pass as
+# they are. Speed joins 40 ms pieces where they fit best, so the pitch stays.
+# Pitch reads the samples faster or slower, after a change of speed that keeps
+# the length.
+class KokorokuShaper {
+    static [int] $Hop = 480
+    static [int] $Reach = 240
+    static [int] $Half = 16
+    static [int] $Phases = 256
+
+    [double] $Speed
+    [double] $Pitch
+    [KokorokuTrack] $Input
+    [KokorokuTrack] $Middle
+    [KokorokuTrack] $Output
+    # Where the next piece is wanted, in samples from the start of Input.
+    [double] $At
+    # How the piece before goes on, which the next one should resemble.
+    [float[]] $Tail
+    [bool] $Begun
+    # Where the next pitched sample is, from the start of Middle.
+    [double] $From
+    [float[]] $Filters
+    # How much came in, and how much of Middle and Output has been made.
+    [long] $Given
+    [long] $Joined
+    [long] $Made
+    [bool] $Closed
+
+    KokorokuShaper([int] $Rate,[int] $PitchPercent) {
+        $this.Pitch = [Math]::Clamp($PitchPercent,25,400)/100.0
+        $this.Speed = [Math]::Clamp($Rate,20,600)/100.0/$this.Pitch
+        $this.Input = [KokorokuTrack]::new()
+        $this.Middle = $this.Input
+        $this.Output = $this.Input
+        if ($this.Speed -ne 1.0) {
+            $this.Middle = [KokorokuTrack]::new()
+            $this.Output = $this.Middle
+            $this.Tail = [float[]]::new([KokorokuShaper]::Hop)
+        }
+        if ($this.Pitch -ne 1.0) {
+            $this.Output = [KokorokuTrack]::new()
+            [int] $width = 2*[KokorokuShaper]::Half
+            [int] $steps = [KokorokuShaper]::Phases
+            # A higher pitch would fold what lies above the new top back down.
+            [double] $cut = 0.94*[Math]::Min(1.0,1.0/$this.Pitch)
+            $this.Filters = [float[]]::new($steps*$width)
+            for ([int] $p=0;$p -lt $steps;$p++) {
+                [double] $sum = 0.0
+                for ([int] $k=0;$k -lt $width;$k++) {
+                    [double] $x = ($k-[KokorokuShaper]::Half+1)-$p/[double]$steps
+                    [double] $r = $x/[KokorokuShaper]::Half
+                    [double] $value = 0.0
+                    if ([Math]::Abs($r) -lt 1.0) { $value = [KokorokuPlayer]::Bessel(8.0*[Math]::Sqrt(1.0-$r*$r)) }
+                    [double] $a = [Math]::PI*$cut*$x
+                    if ([Math]::Abs($a) -gt 0.000000001) { $value *= [Math]::Sin($a)/$a }
+                    $this.Filters[$p*$width+$k] = [float]$value
+                    $sum += $value
+                }
+                for ([int] $k=0;$k -lt $width;$k++) { $this.Filters[$p*$width+$k] = [float]($this.Filters[$p*$width+$k]/$sum) }
+            }
+        }
+    }
+
+    [bool] Plain() { return $this.Speed -eq 1.0 -and $this.Pitch -eq 1.0 }
+
+    # No more is coming. Silence follows, so that the last piece is whole, and
+    # what it adds is cut off again.
+    [void] Close() {
+        if ($this.Closed) { return }
+        $this.Closed = $true
+        if ($this.Plain()) { return }
+        [long] $span = [long][Math]::Round($this.Given/$this.Speed)
+        [long] $all = [long][Math]::Round($this.Given/$this.Speed/$this.Pitch)
+        if ($this.Speed -ne 1.0) {
+            [long] $silence = 4L*[KokorokuShaper]::Hop+[KokorokuShaper]::Reach+[long]([KokorokuShaper]::Hop*$this.Speed)
+            for ([long] $i=0L;$i -lt $silence;$i++) { $this.Input.Add([float]0.0) }
+            $this.Join()
+            if ($this.Joined -gt $span) { $this.Middle.Count = [int][Math]::Max(0L,$this.Middle.Count-($this.Joined-$span)) }
+        }
+        if ($this.Pitch -ne 1.0) {
+            for ([int] $i=0;$i -lt 2*[KokorokuShaper]::Half;$i++) { $this.Middle.Add([float]0.0) }
+            $this.Tune()
+            if ($this.Made -gt $all) { $this.Output.Count = [int][Math]::Max(0L,$this.Output.Count-($this.Made-$all)) }
+        }
+    }
+
+    [void] Work() {
+        if ($this.Speed -ne 1.0) { $this.Join() }
+        if ($this.Pitch -ne 1.0) { $this.Tune() }
+    }
+
+    # Waveform similarity overlap-add.
+    [void] Join() {
+        [int] $size = [KokorokuShaper]::Hop
+        [int] $far = [KokorokuShaper]::Reach
+        while ($true) {
+            [int] $want = [int][Math]::Floor($this.At)
+            if ($want+$far+2*$size -gt $this.Input.Count) { break }
+            [float[]] $data = $this.Input.Data
+            [int] $best = $want
+            $this.Middle.Need($size)
+            if (!$this.Begun) {
+                [Array]::Copy($data,$want,$this.Middle.Data,$this.Middle.Count,$size)
+                $this.Begun = $true
+            }
+            else {
+                [int] $least = [Math]::Max(0,$want-$far)
+                [double] $top = -2.0
+                [int] $near = $want
+                for ([int] $try=$least;$try -le $want+$far;$try+=4) {
+                    [double] $like = $this.Likeness($data,$try,4)
+                    if ($like -gt $top) { $top = $like; $near = $try }
+                }
+                $top = -2.0
+                for ([int] $try=[Math]::Max($least,$near-3);$try -le [Math]::Min($want+$far,$near+3);$try++) {
+                    [double] $like = $this.Likeness($data,$try,1)
+                    if ($like -gt $top) { $top = $like; $best = $try }
+                }
+                for ([int] $i=0;$i -lt $size;$i++) {
+                    [double] $in = 0.5-0.5*[Math]::Cos([Math]::PI*($i+0.5)/$size)
+                    $this.Middle.Data[$this.Middle.Count+$i] = [float]($this.Tail[$i]*(1.0-$in)+$data[$best+$i]*$in)
+                }
+            }
+            $this.Middle.Count += $size
+            $this.Joined += $size
+            [Array]::Copy($data,$best+$size,$this.Tail,0,$size)
+            $this.At += $size*$this.Speed
+            [int] $behind = [Math]::Min([int][Math]::Floor($this.At)-$far,$this.Input.Count)
+            if ($behind -gt 4096) {
+                $this.Input.Drop($behind)
+                $this.At -= $behind
+            }
+        }
+    }
+
+    # How alike the wanted continuation and the samples at Start are, -1 to 1.
+    [double] Likeness([float[]] $Data,[int] $Start,[int] $Step) {
+        [double] $both = 0.0
+        [double] $one = 0.000000001
+        for ([int] $i=0;$i -lt $this.Tail.Length;$i+=$Step) {
+            [double] $value = $Data[$Start+$i]
+            $both += $value*$this.Tail[$i]
+            $one += $value*$value
+        }
+        return $both/[Math]::Sqrt($one)
+    }
+
+    [void] Tune() {
+        [int] $look = [KokorokuShaper]::Half
+        [int] $width = 2*$look
+        while ($true) {
+            [int] $whole = [int][Math]::Floor($this.From)
+            [int] $phase = [int][Math]::Floor(($this.From-$whole)*[KokorokuShaper]::Phases)
+            if ($whole+$look -ge $this.Middle.Count) { break }
+            [double] $sum = 0.0
+            [int] $first = $whole-$look+1
+            for ([int] $k=0;$k -lt $width;$k++) {
+                if ($first+$k -ge 0) { $sum += $this.Middle.Data[$first+$k]*$this.Filters[$phase*$width+$k] }
+            }
+            $this.Output.Add([float]$sum)
+            $this.Made++
+            $this.From += $this.Pitch
+        }
+        [int] $behind = [Math]::Min([int][Math]::Floor($this.From)-$look,$this.Middle.Count)
+        if ($behind -gt 4096) {
+            $this.Middle.Drop($behind)
+            $this.From -= $behind
+        }
+    }
+}
+
+# Speech for other apps. Android asks through its speech service, one request at
+# a time, and takes the samples as 24 kHz mono PCM16 as fast as it has room.
+class KokorokuSpeech {
+    static [int] $Id
+    static [KokorokuShaper] $Shaper
+
+    # The request's number, or 0 while there is no generator. The newest request
+    # wins, whether it comes from this app or another.
+    static [int] Begin([KokorokuLink] $Link,[string] $Text,[string] $Voice,[int] $Rate,[int] $Pitch) {
+        [Threading.Monitor]::Enter($Link.Gate)
+        try {
+            if ($Link.Generator.Length -eq 0) { return 0 }
+            $Link.Open($Text,$false)
+            $Link.Request.Service = $true
+            if ([Array]::IndexOf[string]($Link.VoiceIds,$Voice) -ge 0) { $Link.Request.Voice = $Voice }
+            [KokorokuSpeech]::Id = $Link.Request.Id
+            [KokorokuSpeech]::Shaper = [KokorokuShaper]::new($Rate,$Pitch)
+            return $Link.Request.Id
+        }
+        finally { [Threading.Monitor]::Exit($Link.Gate) }
+    }
+
+    # Returns how many bytes were written, 0 when none came within a moment, -1
+    # at the end, or -2 when the request failed or gave way to another.
+    static [int] Read([KokorokuLink] $Link,[int] $Id,[byte[]] $Bytes) {
+        [Threading.Monitor]::Enter($Link.Gate)
+        try {
+            if ($Id -ne [KokorokuSpeech]::Id -or $null -eq $Link.Request -or $Link.Request.Id -ne $Id) { return -2 }
+            if (!$Link.Active) { if ($Link.Ended) { return -1 }; return -2 }
+            if ($Link.Released -eq $Link.Written -and !$Link.Ended) {
+                [void][Threading.Monitor]::Wait($Link.Gate,20)
+                if ($null -eq $Link.Request -or $Link.Request.Id -ne $Id) { return -2 }
+                if (!$Link.Active) { if ($Link.Ended) { return -1 }; return -2 }
+            }
+            [KokorokuShaper] $shape = [KokorokuSpeech]::Shaper
+            [int] $want = $Bytes.Length -shr 1
+            while ($shape.Output.Count -lt $want -and $Link.Released -lt $Link.Written) {
+                [int] $count = [int][Math]::Min(4800L,$Link.Written-$Link.Released)
+                $shape.Input.Need($count)
+                for ([int] $i=0;$i -lt $count;$i++) {
+                    [float] $value = $Link.Ring[[int](($Link.Released+$i) % $Link.Ring.Length)]
+                    $shape.Input.Data[$shape.Input.Count+$i] = $value
+                    $Link.Measure($value,[KokorokuLink]::Spoken)
+                }
+                $shape.Input.Count += $count
+                $shape.Given += $count
+                $Link.Released += $count
+                [Threading.Monitor]::PulseAll($Link.Gate)
+                $shape.Work()
+            }
+            if ($Link.Ended -and $Link.Released -eq $Link.Written) { $shape.Close() }
+            [int] $take = [Math]::Min($want,$shape.Output.Count)
+            for ([int] $i=0;$i -lt $take;$i++) {
+                [int] $level = [int][Math]::Round([Math]::Clamp([double]$shape.Output.Data[$i],-1.0,1.0)*32767.0)
+                $Bytes[2*$i] = [byte]($level -band 255)
+                $Bytes[2*$i+1] = [byte](($level -shr 8) -band 255)
+            }
+            # What Work still looks at is never behind: it is not in Output.
+            $shape.Output.Drop($take)
+            if ($take -gt 0) {
+                if ($Link.FirstPlayedAt -eq 0L) { $Link.FirstPlayedAt = [Diagnostics.Stopwatch]::GetTimestamp() }
+                return 2*$take
+            }
+            if (!$shape.Closed) { return 0 }
+            $Link.Active = $false
+            return -1
+        }
+        finally { [Threading.Monitor]::Exit($Link.Gate) }
+    }
+
+    # Nobody wants the rest.
+    static [void] End([KokorokuLink] $Link,[int] $Id) {
+        [Threading.Monitor]::Enter($Link.Gate)
+        try { if ($null -ne $Link.Request -and $Link.Request.Id -eq $Id) { $Link.Cancel() } }
         finally { [Threading.Monitor]::Exit($Link.Gate) }
     }
 }
@@ -784,6 +1142,7 @@ class Surface {
     # What the app wants from its host, and what the host has told it.
     [Collections.Generic.Queue[string]] $Wants
     [bool] $Hosted
+    [bool] $Starting
     [bool] $Copying
     [string] $Device
     [string] $Conditions
@@ -829,6 +1188,25 @@ class Surface {
         $this.Text = $this.Samples[0]
         $this.Stored = $this.Text
     }
+
+    # ---- What Android's speech service asks, from its own threads and also when
+    # this app has no screen.
+
+    static [string[]] SpeechVoices() { return [KokorokuLink]::Current.VoiceIds }
+    static [string] SpeechVoice() {
+        [KokorokuLink] $from = [KokorokuLink]::Current
+        [Threading.Monitor]::Enter($from.Gate)
+        try { return $from.VoiceIds[$from.Chosen] }
+        finally { [Threading.Monitor]::Exit($from.Gate) }
+    }
+    # Kokoro's voices are named for how they speak: a for American English, b for British.
+    static [string] SpeechLocale([string] $Voice) {
+        if ($Voice.StartsWith('b',[StringComparison]::Ordinal)) { return 'en-GB' }
+        return 'en-US'
+    }
+    static [int] SpeechBegin([string] $Text,[string] $Voice,[int] $Rate,[int] $Pitch) { return [KokorokuSpeech]::Begin([KokorokuLink]::Current,$Text,$Voice,$Rate,$Pitch) }
+    static [int] SpeechRead([int] $Id,[byte[]] $Bytes) { return [KokorokuSpeech]::Read([KokorokuLink]::Current,$Id,$Bytes) }
+    static [void] SpeechEnd([int] $Id) { [KokorokuSpeech]::End([KokorokuLink]::Current,$Id) }
 
     [string[]] Labels() { return [string[]]@('Kokoroku','Speak','Stop','Speed test','Text','Voice','Copy results','Save audio') }
 
@@ -894,6 +1272,11 @@ class Surface {
     # ---- The host asks after each touch, key and frame, and answers each kind.
 
     [string] Request() {
+        # Unless the speech service has the generator, or is just opening it.
+        if ($this.Starting -and !$this.Link.Claimed) {
+            $this.Starting = $false
+            if ($this.Link.Generator.Length -eq 0) { $this.Wants.Enqueue('run'+[string][char]10+'Start-KokorokuLive') }
+        }
         if ($this.Wants.Count -eq 0) { return '' }
         return $this.Wants.Dequeue()
     }
@@ -905,7 +1288,8 @@ class Surface {
             $this.Wants.Enqueue('full')
             $this.Wants.Enqueue('kept')
             $this.Wants.Enqueue('device')
-            if ($this.Link.Generator.Length -eq 0) { $this.Wants.Enqueue('run'+[string][char]10+'Start-KokorokuLive') }
+            $this.Link.Opened = $true
+            $this.Starting = $true
         }
         elseif ($Kind -ceq 'pause') {
             [string] $now = $this.Shown()
@@ -1127,7 +1511,7 @@ class Surface {
         if ($this.Screen -eq 2) {
             [int] $row = $this.FirstVoice+[int][Math]::Floor(($Y-20.0-$this.Head)/52.0)
             if ($Y -ge 20.0+$this.Head -and $row -lt $this.FirstVoice+$this.VoiceRows() -and $row -lt $this.Link.VoiceIds.Length) {
-                $this.Link.Chosen = $row
+                $this.Link.Choose($row)
                 $this.Leave(0)
             }
             return
@@ -1460,7 +1844,10 @@ class Surface {
             $running = $this.Link.Active
             [KokorokuRequest] $request = $this.Link.Request
             if ($null -ne $request) { $testing = $request.Silent }
-            if ($running) { $words = $request.Text }
+            if ($running) {
+                $words = $request.Text
+                if ($request.Service) { $words = 'Another app is using the voice.' }
+            }
             [long] $column = $this.Follow()-$low.Length
             for ([int] $i=0;$i -lt $low.Length;$i++) {
                 if ($column+$i -lt 0L) { continue }
@@ -1478,6 +1865,11 @@ class Surface {
                 $detail = 'Nothing is measured until one connects'
             }
             elseif ($null -eq $request) { $detail = 'Tap Speak to hear the text below' }
+            elseif ($request.Service) {
+                $caption = 'Spoke for another app'
+                if ($running) { $caption = 'Speaking for another app' }
+                $detail = [Surface]::Number($this.Link.Written/[double][KokorokuLink]::Rate,'F1')+' s of speech'
+            }
             elseif (!$running -and $this.Link.StoppedId -eq $request.Id) {
                 $caption = 'Stopping'
                 if ($this.Link.StopSeenAt -gt 0L) {
