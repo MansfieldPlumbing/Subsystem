@@ -61,14 +61,58 @@ if ($failures -eq 0) {
     Write-Host ('[PASS] {0} capabilities cover all {1} Windows functions PowerPad imports.' -f $table.Bindings.Count, $imports.Count)
 }
 
+# Which Android calls Subsystem already makes: a name search over its own
+# sources, not proof that the call works. A java: entry counts when one file
+# names both the class (as JNI spells it, a/b/C$Inner) and the member.
+$sources = [Collections.Generic.List[string]]::new()
+$sources.Add([IO.File]::ReadAllText((Join-Path $root 'setup.ps1')))
+foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $root 'modules') -Filter '*.psm1') +
+                  @(Get-ChildItem -LiteralPath (Join-Path $root 'scripts') -Filter '*.ps1' -Recurse)) {
+    $sources.Add([IO.File]::ReadAllText($file.FullName))
+}
+function Test-SubsystemCall([string] $Call) {
+    $kind, $name = $Call.Split(':', 2)
+    if ($kind -cne 'java') {
+        $pattern = '\b' + [regex]::Escape($name) + '\b'
+        foreach ($text in $sources) { if ([regex]::IsMatch($text, $pattern)) { return $true } }
+        return $false
+    }
+    $parts = $name.Split('.')
+    $member = $parts[-1]
+    $package = @($parts[0..($parts.Length - 2)] | Where-Object { $_ -cmatch '^[a-z]' })
+    $types = @($parts[0..($parts.Length - 2)] | Where-Object { $_ -cmatch '^[A-Z]' })
+    $class = ($package -join '/') + '/' + ($types -join '$')
+    $memberPattern = if ($member -cmatch '^ACTION_') {
+        [regex]::Escape($member) + '|android\.intent\.action\.' + [regex]::Escape($member.Substring(7))
+    } else { "['""]" + [regex]::Escape($member) + "['""]" }
+    foreach ($text in $sources) {
+        if ($text.Contains($class) -and [regex]::IsMatch($text, $memberPattern)) { return $true }
+    }
+    return $false
+}
+$made = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$androidCalls = 0
+$rowsWithNone = [Collections.Generic.List[string]]::new()
+foreach ($row in $table.Bindings) {
+    $any = $false
+    foreach ($call in @($row.Android)) {
+        $androidCalls++
+        if (Test-SubsystemCall $call) { [void]$made.Add($call); $any = $true }
+    }
+    if (-not $any) { $rowsWithNone.Add($row.Name) }
+}
+Write-Host ('[INFO] Subsystem already makes {0} of {1} Android calls; {2} capabilities have none yet.' -f $made.Count, $androidCalls, $rowsWithNone.Count)
+
 if ($Write) {
-    $format = { param($calls) (@($calls) | ForEach-Object { '`' + $_.TrimStart('+') + '`' + $(if ($_.StartsWith('+')) { ' (new)' } else { '' }) }) -join '<br>' }
+    $format = { param($calls) (@($calls) | ForEach-Object { '`' + $_.TrimStart('+') + '`' + $(if ($_.StartsWith('+')) { ' (new)' } elseif ($made.Contains($_)) { ' (in Subsystem)' } else { '' }) }) -join '<br>' }
     $out = [Text.StringBuilder]::new()
     [void]$out.AppendLine('# Platform bindings')
     [void]$out.AppendLine()
     [void]$out.AppendLine('Written by `tools/Test-PlatformBindings.ps1` from `modules/PlatformBindings.psd1`; edit the table, not this page.')
     [void]$out.AppendLine()
     [void]$out.AppendLine('One row is one capability under one honest name, with the calls that realize it on Windows (as PowerPad imports them), Android and Wayland or Linux. "(new)" marks a Windows call PowerPad does not import yet. Android entries say whether they are NDK exports (`ndk:`), JNIEnv functions (`jni:`) or framework calls through JNI (`java:`).')
+    [void]$out.AppendLine()
+    [void]$out.AppendLine(('"(in Subsystem)" marks an Android call that Subsystem''s own sources already name: {0} of {1}. That is a name search, not proof the call works. These {2} capabilities have no Android call in Subsystem yet: {3}.' -f $made.Count, $androidCalls, $rowsWithNone.Count, ($rowsWithNone -join ', ')))
     foreach ($area in @($table.Bindings | ForEach-Object { $_.Area } | Select-Object -Unique)) {
         [void]$out.AppendLine()
         [void]$out.AppendLine("## $area")
