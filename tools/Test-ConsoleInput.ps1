@@ -114,7 +114,8 @@ foreach ($width in 700,1600) {
     Show-WorkspaceSettings 1 0 100 $width 800 100
     Invoke-SettingsAction 32
     Show-WorkspaceSettings 1 0 100 $width 800 100
-    if ($global:SettingsViewport.Choices.Count -ne 17) { throw 'Palette options' }
+    # Inherit, then every color scheme, Campbell (vivid yellow) included.
+    if ($global:SettingsViewport.Choices.Count -ne 18) { throw 'Palette options' }
     Invoke-SettingsAction 201
     if ((Get-ProfileChoice $global:Profiles PowerShell Schemes) -ne 'Dimidium') { throw 'Default scheme' }
     Key 22 0
@@ -132,7 +133,14 @@ Show-WorkspaceSettings 1 0 100 700 800 100
 if ((Get-SettingsHit 50 145) -ne -1) { throw 'Settings title must be inert' }
 Move-SettingsViewport 10000
 Show-WorkspaceSettings 1 0 100 700 800 100
-if ($viewport.Offset -ne $viewport.Limit -or 33 -notin $global:SettingsLayout.Command) { throw 'Unreachable last card' }
+if ($viewport.Offset -ne $viewport.Limit) { throw 'Settings did not scroll to the end' }
+# The color preview, 10.3 units tall, fills the end of the last page, so the
+# last choice card sits just above it: start that page and find the card there.
+Move-SettingsViewport ($viewport.Anchors[3] - $viewport.Offset)
+Show-WorkspaceSettings 1 0 100 700 800 100
+if (33 -notin $global:SettingsLayout.Command) { throw 'Unreachable last card' }
+Move-SettingsViewport 10000
+Show-WorkspaceSettings 1 0 100 700 800 100
 foreach ($hit in $global:SettingsLayout) {
     if ($hit.Command -lt 100 -and $hit.Command -ne 10 -and ($hit.Y -lt $viewport.Top -or $hit.B -gt $viewport.End)) { throw 'Unclipped hit region' }
 }
