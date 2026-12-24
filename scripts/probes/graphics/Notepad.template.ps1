@@ -21,6 +21,31 @@ $s=@{
     Menu='';Name='';Zoom=100;Numbers=$true;Status=$true;Syntax=$true;First=0;Left=0;Pos=0;Anchor=0
     Reveal=$true;Message='';Animating=$false;Cache=@{};Page=0;Draft='';FindQuery=''
 }
+# Notepad's settings contract. The shell reads it from this script without running it, and calls it with the
+# saved values when they change.
+function Settings {
+    <#
+    .SYNOPSIS
+    Notepad
+    .DESCRIPTION
+    Plain text and scripts in a tab.
+    .PARAMETER Zoom
+    Text size, in percent.
+    .PARAMETER LineNumbers
+    Number each line in the margin.
+    .PARAMETER StatusBar
+    Show the line, column and zoom under the text.
+    .PARAMETER PowerShellColors
+    Color PowerShell scripts by token.
+    #>
+    param(
+        [ComponentModel.Category('View')][ValidateRange(60, 220)][int] $Zoom = 100,
+        [ComponentModel.Category('View')][bool] $LineNumbers = $true,
+        [ComponentModel.Category('View')][bool] $StatusBar = $true,
+        [ComponentModel.Category('View')][bool] $PowerShellColors = $true
+    )
+    $s.Zoom=$Zoom;$s.Numbers=$LineNumbers;$s.Status=$StatusBar;$s.Syntax=$PowerShellColors;$s.Reveal=$true
+}
 $s.Doc.Title='Untitled'
 $s.Tab.Document=$s.Doc
 $s.Load={
