@@ -5,7 +5,7 @@ param([Parameter(Mandatory)][string] $AssemblyPath)
 $ErrorActionPreference = 'Stop'
 $assembly = [Reflection.Assembly]::LoadFrom($AssemblyPath)
 $controller = $assembly.GetType('AndroidSettings',$true)
-$tabs = $assembly.GetType('ConsoleTabs',$true)
+$tabs = $assembly.GetType('ShellTabs',$true)
 foreach ($method in $controller.GetMethods([Reflection.BindingFlags]'DeclaredOnly,Public,Instance,Static')) {
     [Runtime.CompilerServices.RuntimeHelpers]::PrepareMethod($method.MethodHandle)
 }
@@ -21,7 +21,7 @@ try {
     foreach ($openConsole in $false,$true) {
         $trace.Clear()
         $marshal::WriteIntPtr($table,40,[IntPtr]22)
-        $workspace = $tabs::Open($root.FullName)
+        $shell = $tabs::Open($root.FullName)
         $panel = [Activator]::CreateInstance($controller)
         $panel.Log = {param($s) $trace.Add($s)}
         $panel.GetObjectClass = { [IntPtr]1 }
@@ -43,7 +43,7 @@ try {
         $panel.CallIntMethodA = {param($e,$v,$m,$a) $v.ToInt32()}
         $panel.Launch = {
             param($owner,$shared)
-            if ($owner -eq $activity -and [object]::ReferenceEquals($workspace,$shared) -and
+            if ($owner -eq $activity -and [object]::ReferenceEquals($shell,$shared) -and
                 $marshal::ReadIntPtr($table,40) -eq [IntPtr]::Zero) { $trace.Add('launch') }
             0x50575348
         }
@@ -56,10 +56,10 @@ try {
                     $field.SetValue($old,$field.GetValue($panel))
                 }
             }
-            $old.Begin($activity,$workspace)
+            $old.Begin($activity,$shell)
             $trace.Clear()
         }
-        $panel.Begin($activity,$workspace)
+        $panel.Begin($activity,$shell)
         if (!$openConsole) {
             if ($old.Dialog -ne [IntPtr]::Zero -or $controller::Current -ne $panel -or !$trace.Contains('release')) {
                 throw 'Overlapping activity retained a dialog'
@@ -67,9 +67,9 @@ try {
             $trace.RemoveRange(0,$trace.IndexOf('push'))
         }
         if ($trace[0] -ne 'push' -or $trace[-1] -ne 'pop' -or !$trace.Contains('show') -or
-            $workspace.Items.Count -or $trace.Contains('launch')) { throw 'Settings startup' }
+            $shell.Items.Count -or $trace.Contains('launch')) { throw 'Settings startup' }
         if (!$trace.Contains('Text size   100%')) { throw 'Missing initial text size' }
-        $prefs = $workspace.Settings
+        $prefs = $shell.Settings
         foreach ($section in $prefs.Sections) {
             if (!$trace.Contains($section)) { throw "Missing section $section" }
         }
@@ -85,13 +85,13 @@ try {
         if (!$trace.Contains('Text size   110%')) { throw 'Zoom not reflected in contents' }
         # Force a save error in a missing child directory. The dialog title
         # can be hidden, so the view itself needs to contain the warning.
-        $originalPath = $workspace.Settings.Path
-        $workspace.Settings.Path = Join-Path $root.FullName 'missing/workspace.prefs'
+        $originalPath = $shell.Settings.Path
+        $shell.Settings.Path = Join-Path $root.FullName 'missing/shell.prefs'
         $controller::Click([IntPtr]11,[IntPtr]12,[IntPtr]5)
         if (!$trace.Contains('Text size   100%   Changes apply until restart')) { throw 'Save failure hidden' }
-        $workspace.Settings.Path = $originalPath
+        $shell.Settings.Path = $originalPath
         $controller::Click([IntPtr]11,[IntPtr]12,[IntPtr]6)
-        if ($workspace.Settings.Warning) { throw 'Successful save retained stale warning' }
+        if ($shell.Settings.Warning) { throw 'Successful save retained stale warning' }
         $controller::Event($activity,[IntPtr]42,7)
         $controller::Event($activity,[IntPtr]43,11)
         $controller::Event([IntPtr]44,[IntPtr]::Zero,10)
@@ -100,9 +100,9 @@ try {
         $controller::Event($activity,[IntPtr]43,12)
         if ($panel.Window -ne [IntPtr]::Zero -or $panel.Queue -ne [IntPtr]::Zero) { throw 'Stale surface' }
         $controller::Click([IntPtr]11,[IntPtr]99,[IntPtr]4)
-        if ($workspace.Settings.Ime -ne $openConsole) { throw 'Wrong peer or preferences not retained' }
+        if ($shell.Settings.Ime -ne $openConsole) { throw 'Wrong peer or preferences not retained' }
         $controller::Click([IntPtr]11,[IntPtr]12,[IntPtr]4)
-        if ($workspace.Settings.Ime -eq $openConsole -or $workspace.Settings.Warning) { throw 'Setting not applied' }
+        if ($shell.Settings.Ime -eq $openConsole -or $shell.Settings.Warning) { throw 'Setting not applied' }
         if ($openConsole) { $controller::Click([IntPtr]11,[IntPtr]12,[IntPtr]8) }
         else {
             $controller::Click([IntPtr]11,[IntPtr]12,[IntPtr]9)

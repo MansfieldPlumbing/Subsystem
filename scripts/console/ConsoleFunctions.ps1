@@ -21,7 +21,7 @@ foreach ($entry in $aliases.GetEnumerator()) {
     else { Set-Alias -Name $entry.Key -Value $entry.Value -Scope Global }
 }
 
-function global:Set-WorkspaceLocation {
+function global:Set-ConsoleLocation {
     [CmdletBinding(DefaultParameterSetName='Path')]
     param([Parameter(Position=0,ParameterSetName='Path')][string]$Path,
           [Parameter(Mandatory,ParameterSetName='Literal')][string]$LiteralPath,
@@ -51,8 +51,8 @@ function global:Set-WorkspaceLocation {
     }
 }
 $cdAlias=Get-Item -LiteralPath Alias:cd -ErrorAction Ignore
-if ($cdAlias) { Set-Alias cd Set-WorkspaceLocation -Option $cdAlias.Options -Scope Global -Force }
-else { Set-Alias cd Set-WorkspaceLocation -Scope Global }
+if ($cdAlias) { Set-Alias cd Set-ConsoleLocation -Option $cdAlias.Options -Scope Global -Force }
+else { Set-Alias cd Set-ConsoleLocation -Scope Global }
 function global:cd.. { Set-Location .. }
 function global:cd... { Set-Location ../.. }
 function global:Clear-Host { Write-Host -NoNewline "`e[2J`e[H" }

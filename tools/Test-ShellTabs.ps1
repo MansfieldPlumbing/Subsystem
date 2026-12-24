@@ -2,14 +2,14 @@
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot/../modules/Console.psm1"
 Import-Module "$PSScriptRoot/../modules/ConsoleSession.psm1"
-$tabs = New-ConsoleTabs
+$tabs = New-ShellTabs
 $geometry = $tabs.GetType()
 if ($geometry::DistanceSquared(1.5,-2.0,4.5,2.0) -ne 25.0 -or
     $geometry::DistanceSquared(1.5,-2.0,1.5,-2.0) -ne 0.0 -or
     $geometry::PinchSize(12,3,2) -ne 27.0 -or $geometry::PinchSize(12,1,2) -ne 3.0) {
     throw 'Two-finger geometry changed'
 }
-$strip = New-ConsoleTabs
+$strip = New-ShellTabs
 Add-ConsoleTab $strip
 $firstTab = $strip.Active
 $firstTab.Model.EditorInsert('keep')
@@ -26,9 +26,9 @@ $strip.Select($secondTab)
 $strip.OpenSettings()
 if (!$strip.Close() -or $strip.Active -ne $secondTab) { throw 'Settings reused old origin' }
 'PASS stable tab move, midpoint gaps, stale drops and Settings return'
-function Wait-ConsoleTabs {
+function Wait-ShellTabs {
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    while ((Receive-ConsoleTabs $tabs)) {
+    while ((Receive-ShellTabs $tabs)) {
         if ($clock.Elapsed.TotalSeconds -gt 15) { throw 'Workers failed to drain' }
         Start-Sleep -Milliseconds 15
     }
@@ -49,7 +49,7 @@ try {
     Start-ConsoleSubmission $a.Session -Text '$n=41; function Test-FirstTab {}; function Test-FirstTabOther {}' -Width 80
     Start-ConsoleSubmission $b.Session -Text '$n=88' -Width 80
     if ($tabs.Close()) { throw 'Closed a busy tab' }
-    Wait-ConsoleTabs
+    Wait-ShellTabs
     if (!$a.Attention -or $b.Attention) { throw 'Only background completion should notify' }
     if ($a.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 41 -or
         $b.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 88 -or
@@ -82,7 +82,7 @@ try {
     Start-ConsoleSubmission $a.Session -Text '$n++' -Width 80
     $tabs.OpenSettings()
     $tabs.OpenSettings()
-    Wait-ConsoleTabs
+    Wait-ShellTabs
     if (!$a.Attention) { throw 'Settings hid a background completion' }
     if ($tabs.Items.Count -ne 2 -or $tabs.Active -ne $tabs.Settings -or
         $a.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 42) { throw 'Background submission lost' }
@@ -105,7 +105,7 @@ try {
         $prefs.Highlight = $false
         $prefs.Haptics = $false
         $prefs.Save()
-        $reloaded = (New-ConsoleTabs).Settings
+        $reloaded = (New-ShellTabs).Settings
         $reloaded.Load($file)
         if (!$reloaded.Ime -or $reloaded.Zoom -ne 130 -or $reloaded.Highlight -or $reloaded.Haptics -or !$reloaded.Sound -or
             $reloaded.Warning) { throw 'Preferences changed on reload' }
@@ -116,7 +116,7 @@ try {
         $reloaded.Load($file)
         if (!$reloaded.Ime -or $reloaded.Zoom -ne 110 -or $reloaded.Sound -or !$reloaded.Indicators) { throw 'v2 migration' }
         foreach ($command in 11,12,13,22) { $reloaded.Change($command) }
-        $next = New-ConsoleTabs
+        $next = New-ShellTabs
         $next.Settings.Load($file)
         if (!$next.Settings.Compact -or !$next.Settings.Adjacent -or $next.Settings.Indicators -or
             $next.Settings.ColorIndex -ne 2 -or $next.Settings.AccentColor -ne 0xff6ee7b7) { throw 'Card preferences' }
@@ -154,7 +154,7 @@ try {
         $files = $tabs.Apps($root)
         if ($files.Length -ne 1 -or $files[0].FullName -ne $appFile) { throw 'App discovery' }
         Add-ConsoleTab $tabs -Script $files[0]
-        Wait-ConsoleTabs
+        Wait-ShellTabs
         if ($tabs.Active.Caption -ne 'My App' -or $tabs.Active.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 73 -or
             $a.Session.Runspace.SessionStateProxy.GetVariable('n') -ne 42) { throw 'Script app isolation' }
         [void]$tabs.Close()
@@ -187,5 +187,5 @@ try {
 }
 finally {
     foreach ($tab in $tabs.Items) { $tab.Close() }
-    Wait-ConsoleTabs
+    Wait-ShellTabs
 }

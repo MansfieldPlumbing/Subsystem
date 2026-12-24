@@ -11,14 +11,14 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($setup,[ref]$null,[ref
 if ($errors) { throw $errors[0] }
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in 'New-PscSurfaceImage','New-PscGeometryLibrary','New-PscWorkspaceImages','New-PscModuleImage','Get-PscSharedModuleSource','New-PscDeclarationImage','New-PscAndroidInteropImage','Get-JniFunctionTable','Get-StartupScriptAssets') {
+        $statement.Name -in 'New-PscSurfaceImage','New-PscGeometryLibrary','New-PscShellImages','New-PscModuleImage','Get-PscSharedModuleSource','New-PscDeclarationImage','New-PscAndroidInteropImage','Get-JniFunctionTable','Get-StartupScriptAssets') {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
 function Import-LibSourceText([string] $Path) {
     [IO.File]::ReadAllText((Join-Path $script:RepositoryRoot "lib/$Path"))
 }
-$stage = [IO.Directory]::CreateTempSubdirectory('pwsh-workspace-test-')
+$stage = [IO.Directory]::CreateTempSubdirectory('pwsh-shell-test-')
 try {
     $slots = Get-JniFunctionTable
     $interop = New-PscAndroidInteropImage $PscPath $stage.FullName $slots
@@ -63,23 +63,23 @@ try {
     $modules = $stage.CreateSubdirectory('modules')
     $tools = $stage.CreateSubdirectory('tools')
     $SettingsFirst = $true
-    $image = New-PscWorkspaceImages $PscPath $stage.FullName
+    $image = New-PscShellImages $PscPath $stage.FullName
     [IO.File]::WriteAllBytes((Join-Path $stage.FullName 'Pwsh.Terminal.dll'),$image.Terminal)
-    $path = Join-Path $stage.FullName 'Pwsh.Workspace.dll'
-    [IO.File]::WriteAllBytes($path,$image.Workspace)
+    $path = Join-Path $stage.FullName 'Pwsh.Shell.dll'
+    [IO.File]::WriteAllBytes($path,$image.Shell)
     & (Get-Process -Id $PID).Path -NoProfile -File "$PSScriptRoot/Test-PscSettings.ps1" -AssemblyPath $path
     if ($LASTEXITCODE) { throw 'Settings startup test failed' }
     $app = New-PscSurfaceImage $PscPath $stage.FullName (Join-Path $script:RepositoryRoot 'scripts/graphics/Cube.ps1')
     $appPath = Join-Path $stage.FullName 'Pwsh.Surface.dll'
     [IO.File]::WriteAllBytes($appPath,$app.Bytes)
-    & (Get-Process -Id $PID).Path -NoProfile -File "$PSScriptRoot/Test-PscSurface.ps1" -WorkspacePath $path -AppPath $appPath
+    & (Get-Process -Id $PID).Path -NoProfile -File "$PSScriptRoot/Test-PscSurface.ps1" -ShellPath $path -AppPath $appPath
     if ($LASTEXITCODE) { throw 'Compiled surface application failed' }
-    $geometry = New-PscGeometryLibrary $PscPath $stage.FullName $image.Workspace
-    $repeat = New-PscGeometryLibrary $PscPath $stage.FullName $image.Workspace
+    $geometry = New-PscGeometryLibrary $PscPath $stage.FullName $image.Shell
+    $repeat = New-PscGeometryLibrary $PscPath $stage.FullName $image.Shell
     if (![Linq.Enumerable]::SequenceEqual[byte]($geometry,$repeat)) { throw 'Non-deterministic ARM64 library' }
-    # Mutate acquired IR, leaving the workspace and compiler untouched.
+    # Mutate acquired IR, leaving the shell and compiler untouched.
     $api = & $PscPath -Mode Api
-    $leaf = & $PscPath -Mode AnalyzeCilIr -MetadataOnly -AssemblyPath $path -ClassName ConsoleTabs -MethodNames PinchSize
+    $leaf = & $PscPath -Mode AnalyzeCilIr -MetadataOnly -AssemblyPath $path -ClassName ShellTabs -MethodNames PinchSize
     function Assert-RejectedLeaf([string] $Reason) {
         try { [void]$api.LowerA64Float64($leaf) }
         catch {
@@ -119,7 +119,7 @@ try {
     $script:StartupScriptAssets = $null
     $NativeExecutable = @('fixture')
     $assets = Get-StartupScriptAssets
-    if ($assets.Files.ContainsKey('Workspace.psm1')) { throw 'Duplicate source workspace' }
+    if ($assets.Files.ContainsKey('Shell.psm1')) { throw 'Duplicate source shell' }
     foreach ($entry in $assets.Files.GetEnumerator()) {
         [IO.File]::WriteAllBytes((Join-Path $modules.FullName $entry.Key),$entry.Value)
     }
@@ -127,19 +127,19 @@ try {
     @'
 param($Suite)
 $ErrorActionPreference = 'Stop'
-$assembly = [Reflection.Assembly]::LoadFrom((Join-Path $PSScriptRoot 'Pwsh.Workspace.dll'))
+$assembly = [Reflection.Assembly]::LoadFrom((Join-Path $PSScriptRoot 'Pwsh.Shell.dll'))
 $terminal = [Reflection.Assembly]::LoadFrom((Join-Path $PSScriptRoot 'Pwsh.Terminal.dll'))
 if ([ConsoleParser].Assembly -ne $terminal) { throw 'Wrong parser assembly' }
-$workspace = [ConsoleTabs]::Open($PSScriptRoot)
-if ($workspace.GetType().Assembly -ne $assembly -or $workspace.Items.Count -or
-    $workspace.Settings.Path -ne (Join-Path $PSScriptRoot 'workspace.prefs')) { throw 'Startup state' }
+$shell = [ShellTabs]::Open($PSScriptRoot)
+if ($shell.GetType().Assembly -ne $assembly -or $shell.Items.Count -or
+    $shell.Settings.Path -ne (Join-Path $PSScriptRoot 'shell.prefs')) { throw 'Startup state' }
 & (Join-Path $PSScriptRoot "tools/$Suite")
 '@ | Set-Content -LiteralPath $runner
-    foreach ($suite in 'Test-ConsoleTabs.ps1','Test-ConsoleInput.ps1','Test-WorkspaceProfiles.ps1','Test-ConsolePty.ps1','Test-ConsoleTerminal.ps1') {
+    foreach ($suite in 'Test-ShellTabs.ps1','Test-ConsoleInput.ps1','Test-ShellProfiles.ps1','Test-ConsolePty.ps1','Test-ConsoleTerminal.ps1') {
         Copy-Item (Join-Path $PSScriptRoot $suite) $tools.FullName
         & (Get-Process -Id $PID).Path -NoProfile -File $runner $suite
-        if ($LASTEXITCODE) { throw "Compiled workspace failed $suite" }
+        if ($LASTEXITCODE) { throw "Compiled shell failed $suite" }
     }
-    "PASS PSC workspace $($image.Workspace.Length) bytes, terminal $($image.Terminal.Length) bytes, CoreLib only"
+    "PASS PSC shell $($image.Shell.Length) bytes, terminal $($image.Terminal.Length) bytes, CoreLib only"
 }
 finally { $stage.Delete($true) }

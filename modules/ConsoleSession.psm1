@@ -1,7 +1,7 @@
 using module ./Console.psm1
-using module ./Workspace.psm1
+using module ./Shell.psm1
 
-class ConsoleTab : WorkspaceTab {
+class ConsoleTab : ShellTab {
     [ConsoleModel] $Model
     [hashtable] $Session
     [string] $ProfileMarker
@@ -11,7 +11,7 @@ class ConsoleTab : WorkspaceTab {
     [void] Close() { Close-ConsoleSession $this.Session }
 }
 
-class CanvasTab : WorkspaceTab {
+class CanvasTab : ShellTab {
     [hashtable] $App
     [string] $Failure
     [void] Close() {
@@ -40,7 +40,7 @@ function Close-SurfaceAudio($State) {
         } finally { $output.Dispose() }
     }
 }
-function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
+function Open-SurfaceTab([ShellTabs] $Tabs,$Session) {
     if (!$Session) { $Session=$Tabs.Surface }
     $session=$Session
     if (!$session) { throw 'No packaged surface application' }
@@ -118,7 +118,7 @@ function Open-SurfaceTab([ConsoleTabs] $Tabs,$Session) {
     $Tabs.Add($view)
 }
 
-class TerminalTab : WorkspaceTab {
+class TerminalTab : ShellTab {
     [string] $ProfileId
     [ConsoleModel] $Model
     [hashtable] $Pty
@@ -126,7 +126,7 @@ class TerminalTab : WorkspaceTab {
     [void] Close() { Stop-PwshPty $this.Pty }
 }
 
-function Receive-ConsoleTabs([ConsoleTabs] $Tabs) {
+function Receive-ShellTabs([ShellTabs] $Tabs) {
     $pending = $false
     foreach ($tab in $Tabs.Items) {
         if ($tab -isnot [ConsoleTab] -or -not $tab.Busy()) { continue }
@@ -143,13 +143,13 @@ function Receive-ConsoleTabs([ConsoleTabs] $Tabs) {
     return $pending
 }
 
-function New-ConsoleTabs([string] $Directory) {
-    if ($Directory) { return [ConsoleTabs]::Open($Directory) }
-    return [ConsoleTabs]::new()
+function New-ShellTabs([string] $Directory) {
+    if ($Directory) { return [ShellTabs]::Open($Directory) }
+    return [ShellTabs]::new()
 }
 
 function Add-TerminalTab {
-    param([ConsoleTabs] $Tabs, [string] $Name, [string[]] $ArgumentList = @())
+    param([ShellTabs] $Tabs, [string] $Name, [string[]] $ArgumentList = @())
     $tab = [TerminalTab]::new()
     $tab.Caption = $Name
     $tab.ProfileId = "pty/$Name"
@@ -161,7 +161,7 @@ function Add-TerminalTab {
 }
 
 function Add-ConsoleTab {
-    param([ConsoleTabs] $Tabs, [hashtable] $Options = @{}, [string] $ProfilePath, [IO.FileInfo] $Script)
+    param([ShellTabs] $Tabs, [hashtable] $Options = @{}, [string] $ProfilePath, [IO.FileInfo] $Script)
     if ($Script) {
         $Script.Refresh()
         if (!$Script.Exists -or $Script.LinkTarget -or $Script.Directory.LinkTarget -or $Script.Extension -cne '.ps1') {
@@ -244,8 +244,8 @@ function New-ConsoleSession {
                 [void]$import.Invoke()
                 if ($import.Streams.Error.Count) { throw $import.Streams.Error[0] }
             }
-            $shell=Join-Path $PSScriptRoot 'ShellFunctions.ps1'
-            if (![IO.File]::Exists($shell)) { $shell=Join-Path $PSScriptRoot '../scripts/console/ShellFunctions.ps1' }
+            $shell=Join-Path $PSScriptRoot 'ConsoleFunctions.ps1'
+            if (![IO.File]::Exists($shell)) { $shell=Join-Path $PSScriptRoot '../scripts/console/ConsoleFunctions.ps1' }
             if ([IO.File]::Exists($shell)) {
                 $import.Commands.Clear()
                 [void]$import.AddCommand($shell,$false)
@@ -377,5 +377,5 @@ function Receive-ConsoleSubmission {
     $true
 }
 
-Export-ModuleMember -Function Open-SurfaceTab, New-ConsoleTabs, Receive-ConsoleTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
+Export-ModuleMember -Function Open-SurfaceTab, New-ShellTabs, Receive-ShellTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
     Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission

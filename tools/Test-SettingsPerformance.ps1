@@ -10,28 +10,28 @@ $repoRoot = Split-Path $PSScriptRoot -Parent
 $script:RepositoryRoot = $repoRoot
 $PscPath = (Resolve-Path -LiteralPath $PscPath).ProviderPath
 
-# Load compiled Pwsh.Workspace.dll (exact production image via setup.ps1 helpers)
+# Load compiled Pwsh.Shell.dll (exact production image via setup.ps1 helpers)
 $setup = Join-Path $repoRoot 'setup.ps1'
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($setup, [ref]$null, [ref]$errors)
 if ($errors) { throw $errors[0] }
 foreach ($statement in $ast.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $statement.Name -in 'New-PscWorkspaceImages', 'New-PscModuleImage', 'Get-PscSharedModuleSource', 'New-PscDeclarationImage') {
+        $statement.Name -in 'New-PscShellImages', 'New-PscModuleImage', 'Get-PscSharedModuleSource', 'New-PscDeclarationImage') {
         . ([scriptblock]::Create($statement.Extent.Text))
     }
 }
 $stage = [IO.Directory]::CreateTempSubdirectory('settings-perf-')
 try {
     $SettingsFirst = $true
-    $image = New-PscWorkspaceImages $PscPath $stage.FullName
-    $wsPath = Join-Path $stage.FullName 'Pwsh.Workspace.dll'
-    [IO.File]::WriteAllBytes($wsPath, $image.Workspace)
+    $image = New-PscShellImages $PscPath $stage.FullName
+    $wsPath = Join-Path $stage.FullName 'Pwsh.Shell.dll'
+    [IO.File]::WriteAllBytes($wsPath, $image.Shell)
     $wsAsm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($wsPath))
     $bridgeType = $wsAsm.GetType('AndroidCanvasBridge', $true)
     $sceneType = $wsAsm.GetType('SurfaceSettingsScene', $true)
     $drawListType = $wsAsm.GetType('SurfaceDrawList', $true)
-    $tabsType = $wsAsm.GetType('ConsoleTabs', $true)
+    $tabsType = $wsAsm.GetType('ShellTabs', $true)
 
     # 1. Verify AndroidCanvasBridge JNI elision + MeasureText cache
     $bridge = [Activator]::CreateInstance($bridgeType)
@@ -180,7 +180,7 @@ try {
         $bridge.Dispose()
     }
 
-    # 2. Full Show-WorkspaceSettings benchmark in Start-Console.ps1 (direct comparison to 97fa73a baseline)
+    # 2. Full Show-ShellSettings benchmark in Start-Console.ps1 (direct comparison to 97fa73a baseline)
     $startConsole = Join-Path $repoRoot 'scripts/console/Start-Console.ps1'
     $scErrors = $null
     $scAst = [Management.Automation.Language.Parser]::ParseFile($startConsole, [ref]$null, [ref]$scErrors)
@@ -191,15 +191,15 @@ try {
         $fnDefs[$short] = $fn.Extent.Text
     }
 
-    foreach ($name in 'ConvertTo-CanvasColor', 'Show-WorkspaceSettings', 'Get-SettingsHit', 'Move-SettingsViewport', 'Invoke-SettingsAction') {
+    foreach ($name in 'ConvertTo-CanvasColor', 'Show-ShellSettings', 'Get-SettingsHit', 'Move-SettingsViewport', 'Invoke-SettingsAction') {
         if (-not $fnDefs.ContainsKey($name)) { throw "Missing function $name in Start-Console.ps1" }
         . ([scriptblock]::Create($fnDefs[$name]))
     }
 
-    Import-Module (Join-Path $repoRoot 'modules/WorkspaceProfiles.psm1')
-    $global:Profiles = Get-WorkspaceProfiles $stage.FullName 'legacy' @('pwsh', 'bash')
-    $global:ConsoleTabs = $tabsType::Open($stage.FullName)
-    $global:ConsoleTabs.OpenSettings()
+    Import-Module (Join-Path $repoRoot 'modules/ShellProfiles.psm1')
+    $global:Profiles = Get-ShellProfiles $stage.FullName 'legacy' @('pwsh', 'bash')
+    $global:ShellTabs = $tabsType::Open($stage.FullName)
+    $global:ShellTabs.OpenSettings()
     $global:TabFont = [IntPtr]::Zero
     $global:ConsoleFont = [IntPtr]::Zero
     $global:SettingsViewport = $null
@@ -222,13 +222,13 @@ try {
         @{ Label = 'Landscape 1600x700'; W = 1600; H = 700; Unit = 48; MaxCalls = 90 }
     )) {
         for ($w = 0; $w -lt $Warmups; $w++) {
-            $null = Show-WorkspaceSettings ([IntPtr]1) 0 48 $case.W ($case.H - 48) $case.Unit
+            $null = Show-ShellSettings ([IntPtr]1) 0 48 $case.W ($case.H - 48) $case.Unit
         }
         $samples = [double[]]::new($Iterations)
         $stubStats.Total = 0; $stubStats.Text = 0; $stubStats.Rect = 0; $stubStats.RoundRect = 0; $stubStats.Circle = 0
         for ($it = 0; $it -lt $Iterations; $it++) {
             $t0 = [Diagnostics.Stopwatch]::GetTimestamp()
-            $null = Show-WorkspaceSettings ([IntPtr]1) 0 48 $case.W ($case.H - 48) $case.Unit
+            $null = Show-ShellSettings ([IntPtr]1) 0 48 $case.W ($case.H - 48) $case.Unit
             $samples[$it] = [Diagnostics.Stopwatch]::GetElapsedTime($t0).TotalMilliseconds
         }
         [Array]::Sort($samples)
@@ -241,7 +241,7 @@ try {
         if ($avgCalls -gt $case.MaxCalls) {
             throw "$($case.Label) draw calls ($avgCalls) exceeded expected limit ($($case.MaxCalls))."
         }
-        "PASS Host Show-WorkspaceSettings $($case.Label): median=$($median.ToString('F3')) ms, p95=$($p95.ToString('F3')) ms, avgCalls=$avgCalls, hits=$($global:SettingsViewport.Rect.Count)"
+        "PASS Host Show-ShellSettings $($case.Label): median=$($median.ToString('F3')) ms, p95=$($p95.ToString('F3')) ms, avgCalls=$avgCalls, hits=$($global:SettingsViewport.Rect.Count)"
     }
 }
 finally {

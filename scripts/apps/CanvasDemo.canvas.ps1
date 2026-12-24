@@ -1,4 +1,4 @@
-# Private CanvasDemo workspace adapter. Build with tools/Test-GraphicsCanvas.ps1.
+# Private CanvasDemo shell adapter. Build with tools/Test-GraphicsCanvas.ps1.
 # The producer and labels come from the frozen CellCanvas source.
 $state = @{ Animating = $false; PreviousLeft = $false; Distance = 0.0 }
 if ($null -eq $state.Cells) {

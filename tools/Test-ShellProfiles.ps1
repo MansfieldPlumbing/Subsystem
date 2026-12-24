@@ -3,9 +3,9 @@
 $ErrorActionPreference='Stop'
 Import-Module "$PSScriptRoot/../modules/Console.psm1"
 Import-Module "$PSScriptRoot/../modules/ConsoleSession.psm1"
-Import-Module "$PSScriptRoot/../modules/WorkspaceProfiles.psm1"
+Import-Module "$PSScriptRoot/../modules/ShellProfiles.psm1"
 $root=[IO.Directory]::CreateTempSubdirectory('profile-test-')
-$global:ConsoleTabs=New-ConsoleTabs
+$global:ShellTabs=New-ShellTabs
 $global:ConsoleOptions=@{}
 function Start-LooperTimer {}
 $source=Join-Path $PSScriptRoot '../modules/Start-Console.ps1'
@@ -14,32 +14,32 @@ $tree=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$null,[ref
 $entry=$tree.EndBlock.Statements.Where({$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'global:Open-ConsoleTab'})
 . ([scriptblock]::Create($entry[0].Extent.Text))
 try {
-    $sample=Get-WorkspaceProfiles $root.FullName (Join-Path $root.FullName Profile.ps1) @('yazi','tool')
+    $sample=Get-ShellProfiles $root.FullName (Join-Path $root.FullName Profile.ps1) @('yazi','tool')
     $text='throw "must not execute on discovery"'
-    $saved=$ConsoleTabs.SaveScript($root.FullName,$text)
-    $discovered=$ConsoleTabs.Apps($root.FullName)
+    $saved=$ShellTabs.SaveScript($root.FullName,$text)
+    $discovered=$ShellTabs.Apps($root.FullName)
     if ($discovered.Length -ne 1 -or $discovered[0].Name -cne $saved -or [IO.File]::ReadAllText($discovered[0].FullName) -cne $text) { throw 'Script import' }
-    if ($sample.Shells['pty/yazi'].Arguments[0] -cne $root.FullName -or $sample.Shells['pty/tool'].Arguments.Length) {throw 'PTY startup arguments'}
+    if ($sample.Entries['pty/yazi'].Arguments[0] -cne $root.FullName -or $sample.Entries['pty/tool'].Arguments.Length) {throw 'PTY startup arguments'}
     foreach ($name in 'Dev','Writing') {
         $dir=$root.CreateSubdirectory("Profiles/$name")
         [IO.File]::WriteAllText((Join-Path $dir.FullName 'Profile.ps1'),'$global:identity = $PROFILE')
     }
     $legacy=Join-Path $root.FullName Profile.ps1
-    $global:Profiles=Get-WorkspaceProfiles $root.FullName $legacy @('tool')
+    $global:Profiles=Get-ShellProfiles $root.FullName $legacy @('tool')
     Set-ProfileChoice $Profiles Default Dev
     Set-ProfileChoice $Profiles Schemes 'One Half Dark'
     Set-ProfileChoice $Profiles Edit Writing
     Set-ProfileChoice $Profiles Syntax 'PowerPad Light'
-    $global:Profiles=Get-WorkspaceProfiles $root.FullName $legacy @('tool')
+    $global:Profiles=Get-ShellProfiles $root.FullName $legacy @('tool')
     Open-ConsoleTab
     Open-ConsoleTab Writing
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    while (Receive-ConsoleTabs $ConsoleTabs) {
+    while (Receive-ShellTabs $ShellTabs) {
         if ($timer.Elapsed.TotalSeconds -gt 15) { throw 'Profile timeout' }
         Start-Sleep -Milliseconds 15
     }
-    if ($ConsoleTabs.Items[0].ProfileId -ne 'Dev' -or $ConsoleTabs.Active.ProfileId -ne 'Writing') {throw 'Profile resolution'}
-    foreach ($tab in $ConsoleTabs.Items) {
+    if ($ShellTabs.Items[0].ProfileId -ne 'Dev' -or $ShellTabs.Active.ProfileId -ne 'Writing') {throw 'Profile resolution'}
+    foreach ($tab in $ShellTabs.Items) {
         $path=$tab.Session.Runspace.SessionStateProxy.GetVariable('identity')
         if ($path -ne (Join-Path $root.FullName "Profiles/$($tab.ProfileId)/Profile.ps1") -or $tab.ProfileMarker) {throw "Startup failed $path"}
         if ((Get-ProfileChoice $Profiles $tab.ProfileId Schemes) -ne 'One Half Dark') {throw 'Palette inheritance'}
@@ -52,6 +52,6 @@ try {
     'PASS default resolution, isolated profile startup, persistence and independent syntax/ANSI colors'
 }
 finally {
-    foreach ($tab in $ConsoleTabs.Items) { $tab.Close() }
+    foreach ($tab in $ShellTabs.Items) { $tab.Close() }
     $root.Delete($true)
 }

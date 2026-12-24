@@ -1,7 +1,7 @@
 #requires -Version 7.7
-param([Parameter(Mandatory)][string] $WorkspacePath,[Parameter(Mandatory)][string] $AppPath)
+param([Parameter(Mandatory)][string] $ShellPath,[Parameter(Mandatory)][string] $AppPath)
 $ErrorActionPreference = 'Stop'
-$ws = [Reflection.Assembly]::LoadFrom($WorkspacePath)
+$ws = [Reflection.Assembly]::LoadFrom($ShellPath)
 $assembly = [Reflection.Assembly]::LoadFrom($AppPath)
 if ($assembly.GetReferencedAssemblies().Name -cne 'System.Private.CoreLib') { throw 'Unexpected app dependency' }
 $appType = $assembly.GetType('Surface',$true)
