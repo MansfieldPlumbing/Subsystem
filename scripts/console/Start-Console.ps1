@@ -180,7 +180,48 @@ function global:ConvertTo-CanvasColor([int] $Rgb) {
     ConvertTo-ArgbColor (($Rgb -shr 16) -band 0xff) (($Rgb -shr 8) -band 0xff) ($Rgb -band 0xff)
 }
 
+# The app in the tab Settings was opened from gets a page of its own, drawn from the Settings function in its
+# script. The cards are rebuilt only when that app or its saved values change.
+function global:Sync-AppSettingsPage {
+    $p = $global:ShellTabs.Settings
+    $from = $global:ShellTabs.ReturnTab()
+    $app = if ($from -and $from.PSObject.Properties['App'] -and $from.App -is [hashtable]) { $from.App }
+    $contract = if ($app) { $app['Contract'] }
+    if (!$contract -or !$global:Profiles) {
+        if ($p.AppName) { $p.HideApp(); $global:AppSettings = $null }
+        return
+    }
+    $values = Get-ShellSettingValues $global:Profiles $contract
+    $key = "$($from.Id) $($contract.Invocation($values))"
+    if ($global:AppSettings -and $global:AppSettings.Key -ceq $key) { return }
+    $count = $contract.Settings.Length
+    $kinds = [string[]]::new($count); $titles = [string[]]::new($count); $hints = [string[]]::new($count)
+    $labels = [string[]]::new($count); $on = [bool[]]::new($count)
+    for ($i = 0; $i -lt $count; $i++) {
+        $setting = $contract.Settings[$i]
+        $kinds[$i] = switch ($setting.Kind.ToString()) { 'Toggle' { 'Toggle' } 'Choice' { 'Choice' } { $_ -in 'Slider','Number' } { 'Step' } default { 'Value' } }
+        $titles[$i] = $setting.Title
+        $hints[$i] = $setting.Description
+        $labels[$i] = $values[$setting.Key]
+        $on[$i] = $values[$setting.Key] -ceq 'true'
+    }
+    $p.ShowApp($from.Caption, $kinds, $titles, $hints, $labels, $on)
+    $global:AppSettings = @{ Key = $key; App = $app; Contract = $contract; Values = $values }
+}
+
+# Saves one setting of the app on the Settings page, checked against its contract, and has the app apply it.
+function global:Set-AppSetting([int] $Index, [string] $Value) {
+    $entry = $global:AppSettings
+    $setting = $entry.Contract.Settings[$Index]
+    $line = if ($setting.Kind.ToString() -ceq 'Toggle') { "Settings -$($setting.Key):`$$Value" } else { "Settings -$($setting.Key) '$($Value.Replace("'","''"))'" }
+    $values = Set-ShellSettingValues $global:Profiles $entry.Contract $line
+    $arguments = ConvertTo-ShellSettingArguments $entry.Contract $values
+    $null = & $entry.App.Settings @arguments
+    $global:AppSettings.Key = ''
+}
+
 function global:Show-ShellSettings($Canvas, [float] $Left, [float] $Top, [float] $Width, [float] $Height, [float] $Button) {
+    Sync-AppSettingsPage
     $p = $global:ShellTabs.Settings
     $font = if ($null -ne $global:TabFont) { [IntPtr]$global:TabFont } else { [IntPtr]::Zero }
     $v = $global:SettingsViewport
@@ -230,6 +271,12 @@ function global:Show-ShellSettings($Canvas, [float] $Left, [float] $Top, [float]
                 $optionLabels[$k] = $disp
             }
         }
+    }
+
+    if ($scene.Expanded -ge 300 -and $global:AppSettings) {
+        $setting = $global:AppSettings.Contract.Settings[$scene.Expanded - 300]
+        $optionLabels = [string[]]$setting.Choices
+        for ($k = 0; $k -lt $optionLabels.Length; $k++) { $v.Choices[200 + $k] = @{ App = $scene.Expanded - 300; Value = $optionLabels[$k] } }
     }
 
     $scene.Build($p, $Left, $Top, $Width, $Height, $Button, $font, $choiceLabels, $optionLabels, $schemeColors, $syntaxColors)
@@ -306,9 +353,47 @@ function global:Invoke-SettingsAction([int] $Command) {
     $prefs = $global:ShellTabs.Settings
     $global:SettingsPress = -1
     $v=$global:SettingsViewport
+    $appPage=$prefs.BasePages.Length
     if ($Command -in 30..33) {
         $v.Expanded=if ($v.Expanded -eq $Command) {0} else {$Command}
         $v.Offset=$v.Anchors[3]+1.42*$v.Unit*($Command-30)
+    }
+    elseif ($Command -ge 300 -and $Command -lt 800 -and $global:AppSettings -and ($Command % 100) -lt $global:AppSettings.Contract.Settings.Length) {
+        $index=$Command % 100
+        $setting=$global:AppSettings.Contract.Settings[$index]
+        $current=[string]$global:AppSettings.Values[$setting.Key]
+        try {
+            switch ($setting.Kind.ToString()) {
+                'Toggle' { Set-AppSetting $index $(if ($current -ceq 'true') {'false'} else {'true'}) }
+                'Choice' {
+                    $v.Expanded=if ($v.Expanded -eq $Command) {0} else {$Command}
+                    $v.Offset=[Math]::Min([double]$v.Anchors[$appPage]+1.42*$v.Unit*$index,[double]$v.Limit+$setting.Choices.Length*$v.Unit)
+                }
+                { $_ -in 'Slider','Number' } {
+                    if ($Command -lt 400) { Set-AppSetting $index $setting.Default }
+                    else {
+                        $number=[double]::Parse($current,[Globalization.CultureInfo]::InvariantCulture)
+                        $range=if ($setting.Bounded) { $setting.Maximum-$setting.Minimum } else { 0.0 }
+                        $step=if (!$setting.Whole) { if ($range -gt 0) { $range/20 } else { 0.1 } } elseif ($range -ge 100) { 10 } elseif ($range -ge 40) { 5 } else { 1 }
+                        $number+=if ($Command -ge 700) { $step } else { -$step }
+                        if ($setting.Bounded) { $number=[Math]::Clamp($number,$setting.Minimum,$setting.Maximum) }
+                        Set-AppSetting $index $number.ToString([Globalization.CultureInfo]::InvariantCulture)
+                    }
+                }
+                default { $prefs.Warning="Change $($setting.Title) with Set-ShellSetting" }
+            }
+            if ($setting.Kind.ToString() -cne 'Choice' -and $setting.Kind.ToString() -notin 'Text','Color','Path') { $prefs.Warning='' }
+        }
+        catch { $prefs.Warning="Could not save $($setting.Title)" }
+        $prefs.FocusCommand=$Command
+    }
+    elseif ($Command -ge 200 -and $v.Choices.ContainsKey($Command) -and $v.Choices[$Command].ContainsKey('App')) {
+        $choice=$v.Choices[$Command]
+        try { Set-AppSetting $choice.App $choice.Value; $prefs.Warning='' }
+        catch { $prefs.Warning='Could not save the setting' }
+        $prefs.FocusCommand=$v.Expanded
+        $v.Expanded=0
+        $v.Offset=[Math]::Min([double]$v.Anchors[$appPage],[double]$v.Limit)
     }
     elseif ($Command -ge 200 -and $v.Choices.ContainsKey($Command)) {
         $choice=$v.Choices[$Command]

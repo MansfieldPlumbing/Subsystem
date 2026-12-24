@@ -27,6 +27,13 @@ class SettingCard {
 class SettingsTab : ShellTab {
     [string[]] $Pages = @('Appearance','Input','Tabs','Profiles')
     [SettingCard[]] $Cards
+    # The app open in the tab Settings was reached from shows its own settings as a last page, drawn from
+    # the Settings function in its script. Commands 300 and up are its settings, in declared order.
+    [string] $AppName
+    [string[]] $AppLabels = [string[]]@()
+    [bool[]] $AppOn = [bool[]]@()
+    hidden [string[]] $BasePages = @('Appearance','Input','Tabs','Profiles')
+    hidden [SettingCard[]] $BaseCards
     [int[]] $Accents = @(0xff60cdff,0xffb9a1ff,0xff6ee7b7,0xffffb86b)
     [string[]] $AccentNames = @('Sky','Iris','Mint','Amber')
     [int] $ColorIndex
@@ -54,7 +61,38 @@ class SettingsTab : ShellTab {
     [int] $LabelColor = 0xfff5f5f5
     [int] $HintColor = 0xffbbbbbf
 
+    [void] ShowApp([string] $Name, [string[]] $Kinds, [string[]] $Titles, [string[]] $Hints, [string[]] $Values, [bool[]] $On) {
+        $this.AppName = $Name
+        $this.AppLabels = $Values
+        $this.AppOn = $On
+        $named = [string[]]::new($this.BasePages.Length + 1)
+        [Array]::Copy($this.BasePages, $named, $this.BasePages.Length)
+        $named[$this.BasePages.Length] = $Name
+        $this.Pages = $named
+        $list = [Collections.Generic.List[SettingCard]]::new($this.BaseCards)
+        for ($i = 0; $i -lt $Kinds.Length; $i++) {
+            $list.Add([SettingCard]::new($this.BasePages.Length, 300 + $i, $Kinds[$i], $Titles[$i], $Hints[$i]))
+        }
+        $this.Cards = $list.ToArray()
+    }
+
+    [void] HideApp() {
+        $this.AppName = ''
+        $this.AppLabels = [string[]]@()
+        $this.AppOn = [bool[]]@()
+        $this.Pages = $this.BasePages
+        $this.Cards = $this.BaseCards
+        if ($this.Category -ge $this.Pages.Length) { $this.Category = 0 }
+    }
+
+    [string] AppLabel([int] $Command) {
+        $at = $Command % 100
+        if ($at -lt $this.AppLabels.Length) { return $this.AppLabels[$at] }
+        return ''
+    }
+
     [bool] Enabled([int] $Row) {
+        if ($Row -ge 300 -and $Row -lt 300 + $this.AppOn.Length) { return $this.AppOn[$Row - 300] }
         if ($Row -eq 1) { return $this.Highlight }
         if ($Row -eq 2) { return $this.Sound }
         if ($Row -eq 3) { return $this.Haptics }
@@ -91,6 +129,7 @@ class SettingsTab : ShellTab {
             [SettingCard]::new(3,31,'Choice','Edit profile','Defaults apply to all'),
             [SettingCard]::new(3,32,'Choice','Color scheme','Terminal palette'),
             [SettingCard]::new(3,33,'Choice','Syntax theme','PowerShell tokens'))
+        $this.BaseCards = $this.Cards
     }
 
     [void] Load([string] $File) {
@@ -166,6 +205,14 @@ class TabStrip {
     [float] $Width
     [float] $Button
     [float] $Start
+
+    # The tab Settings was opened from, if it is still open.
+    [ShellTab] ReturnTab() {
+        foreach ($candidate in $this.Items) {
+            if ($candidate.Id -eq $this.ReturnId) { return $candidate }
+        }
+        return $null
+    }
 
     [void] Add([ShellTab] $Tab) {
         if ($this.Items.Contains($Tab)) { throw 'Tab already open.' }
@@ -1641,7 +1688,7 @@ class SurfaceSettingsScene {
     [bool] $Drag
     [bool] $Capture
     hidden [int[]] $CardCounts = [int[]]::new(4)
-    hidden [string[]] $NavIcons = @('◐','⌨','▤','◎')
+    hidden [string[]] $NavIcons = @('◐','⌨','▤','◎','▣')
     hidden [string[]] $ZoomLabels = @('−','100%','+')
     hidden [int] $CachedZoom = 100
 
@@ -1678,13 +1725,18 @@ class SurfaceSettingsScene {
         }
         $optCount = 0
         if ($null -ne $OptionLabels) { $optCount = $OptionLabels.Length }
+        $openPage = -1
+        for ($ci = 0; $ci -lt $cards.Length; $ci++) {
+            if ($this.Expanded -ne 0 -and $cards[$ci].Command -eq $this.Expanded) { $openPage = $cards[$ci].Page }
+        }
 
         $extent = 0.0
         for ($group = 0; $group -lt $pageCount; $group++) {
             $this.Anchors[$group] = $extent
             $extent += $u * (1.20 + 1.42 * $this.CardCounts[$group])
             if ($group -eq 0) { $extent += 1.65 * $u }
-            if ($group -eq 3) { $extent += (10.3 + $optCount) * $u }
+            if ($group -eq 3) { $extent += 10.3 * $u }
+            if ($group -eq $openPage) { $extent += $optCount * $u }
         }
         $this.Limit = [Math]::Max(0.0, $extent + 0.6 * $u - ($clipEnd - $clipTop))
         $this.Offset = [Math]::Clamp($this.Offset, 0.0, $this.Limit)
@@ -1718,7 +1770,7 @@ class SurfaceSettingsScene {
                 $this.DrawList.RoundRect([float]$nx, [float]$ny, [float]$nr, [float]$nb, [float](0.12 * $u), $this.Theme.NavSelectedBg)
                 $this.DrawList.RoundRect([float]$nx, [float]($ny + 0.22 * $u), [float]($nx + 0.065 * $u), [float]($ny + 0.68 * $u), [float](0.032 * $u), $accent)
             }
-            $this.DrawList.Text($this.NavIcons[$i], [float]($nx + 0.26 * $u), [float]($ny + 0.61 * $u), [float](0.42 * $u), $fg, $Font)
+            $this.DrawList.Text($this.NavIcons[[Math]::Min($i, $this.NavIcons.Length - 1)], [float]($nx + 0.26 * $u), [float]($ny + 0.61 * $u), [float](0.42 * $u), $fg, $Font)
             if ($wide) {
                 $this.DrawList.Text($pages[$i], [float]($nx + 1.05 * $u), [float]($ny + 0.56 * $u), [float](0.315 * $u), $fg, $Font)
             }
@@ -1815,7 +1867,8 @@ class SurfaceSettingsScene {
                     if ($visible) {
                         $label = ''
                         $idx = $id - 30
-                        if ($null -ne $ChoiceLabels -and $idx -ge 0 -and $idx -lt $ChoiceLabels.Length) {
+                        if ($id -ge 300) { $label = $Settings.AppLabel($id) }
+                        elseif ($null -ne $ChoiceLabels -and $idx -ge 0 -and $idx -lt $ChoiceLabels.Length) {
                             $label = $ChoiceLabels[$idx]
                         }
                         $a = $right - 3.91 * $u
@@ -1824,6 +1877,46 @@ class SurfaceSettingsScene {
                         $fs = [float]([Math]::Min(0.29, 5.3 / $len) * $u)
                         $this.DrawList.Text($label, [float]($a + 0.14 * $u), [float]($y + 0.76 * $u), $fs, $fg, $Font)
                         $this.DrawList.Text('⌄', [float]($right - 0.6 * $u), [float]($y + 0.73 * $u), [float](0.31 * $u), $hint, $Font)
+                    }
+                    $this.RecordBodyHit('card:' + $id.ToString(), $x, $y, $right, $bottom, $id, $focus, $clipTop, $clipEnd, $u, $accent)
+                }
+                elseif ($kind -ceq 'Step') {
+                    # A number the app declares: minus, the value (tap to reset), plus.
+                    $step = $card.Command
+                    for ($i = 0; $i -lt 3; $i++) {
+                        $a = $right - (3 - $i) * 1.04 * $u - 0.11 * $u
+                        $r = $a + 1.04 * $u
+                        $stepText = '−'
+                        if ($i -eq 1) { $stepText = $Settings.AppLabel($step) }
+                        if ($i -eq 2) { $stepText = '+' }
+                        if ($visible) {
+                            $this.DrawList.RoundRect([float]$a, [float]($y + 0.23 * $u), [float]($a + 0.98 * $u), [float]($bottom - 0.23 * $u), [float](0.09 * $u), $this.Theme.ControlBg)
+                            $sz = [float](0.41 * $u)
+                            $off = 0.35 * $u
+                            if ($i -eq 1) { $sz = [float]([Math]::Min(0.28, 2.6 / [Math]::Max(1, $stepText.Length)) * $u); $off = 0.16 * $u }
+                            $this.DrawList.Text($stepText, [float]($a + $off), [float]($y + 0.77 * $u), $sz, $fg, $Font)
+                        }
+                        # 600 and up lower the value, 700 and up raise it.
+                        $cmd = $step
+                        if ($i -eq 0) { $cmd = $step + 300 }
+                        if ($i -eq 2) { $cmd = $step + 400 }
+                        $this.RecordBodyHit('card:' + $cmd.ToString(), $a, $y, $r, $bottom, $cmd, $focus, $clipTop, $clipEnd, $u, $accent)
+                    }
+                }
+                elseif ($kind -ceq 'Value') {
+                    # Text, a path or a color: shown here, set with Set-ShellSetting.
+                    $id = $card.Command
+                    if ($visible) {
+                        $label = $Settings.AppLabel($id)
+                        $a = $right - 3.91 * $u
+                        $this.DrawList.RoundRect([float]$a, [float]($y + 0.22 * $u), [float]($right - 0.15 * $u), [float]($bottom - 0.22 * $u), [float](0.11 * $u), $this.Theme.ControlBg)
+                        if ($label.Length -eq 7 -and $label.StartsWith('#', [StringComparison]::Ordinal)) {
+                            $swatch = -16777216 -bor [Convert]::ToInt32($label.Substring(1), 16)
+                            $this.DrawList.RoundRect([float]($right - 0.78 * $u), [float]($y + 0.38 * $u), [float]($right - 0.31 * $u), [float]($bottom - 0.38 * $u), [float](0.06 * $u), $swatch)
+                        }
+                        $len = [Math]::Max(1, $label.Length)
+                        $fs = [float]([Math]::Min(0.29, 5.3 / $len) * $u)
+                        $this.DrawList.Text($label, [float]($a + 0.14 * $u), [float]($y + 0.76 * $u), $fs, $fg, $Font)
                     }
                     $this.RecordBodyHit('card:' + $id.ToString(), $x, $y, $right, $bottom, $id, $focus, $clipTop, $clipEnd, $u, $accent)
                 }

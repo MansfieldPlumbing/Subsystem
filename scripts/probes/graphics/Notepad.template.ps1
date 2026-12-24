@@ -400,4 +400,4 @@ $s.Input={
     }
     catch { $s.Message=$_.Exception.GetBaseException().Message;return $true }
 }
-@{State=$s;Draw=$s.Draw;Input=$s.Input;Caption={param($state) $state.Tab.Caption()}}
+@{State=$s;Draw=$s.Draw;Input=$s.Input;Caption={param($state) $state.Tab.Caption()};Settings=${function:Settings}.GetNewClosure()}
