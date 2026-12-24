@@ -10,11 +10,10 @@
 # while, so it has to be called while the app is quiet too.
 
 # The next piece of $Text from $At on, for one front end job, and where the
-# piece after it starts. The generator's input takes about 15 seconds of speech at
-# once, so long text is cut: at a blank line or the end of a sentence if there is one,
-# else at a lesser mark, else between words. Digits and symbols count for more,
-# as they are read out as words, and so does the end of a sentence, for its pause.
-# Text that fits is passed on whole.
+# piece after it starts. Long text is cut so that every worker has something to do
+# and the first sound comes early: at a blank line or the end of a sentence if there
+# is one, else at a lesser mark, else between words. Digits and symbols count for
+# more, as they are read out as words. Text that fits is passed on whole.
 function Get-KokorokuPiece([string] $Text,[int] $At,[int] $Limit=200) {
     $size = 0; $sentence = $mark = $space = 0; $end = $Text.Length
     for ($i=$At; $i -lt $Text.Length; $i++) {
@@ -40,17 +39,13 @@ function Get-KokorokuPiece([string] $Text,[int] $At,[int] $Limit=200) {
             $word = $before
             while ($word -gt $At -and [char]::IsLetter($Text[$word-1])) { $word-- }
             $word = $Text.Substring($word,$before-$word)
-            if ($Text[$before] -cne '.' -or $word -cnotmatch '^(\p{Lu}|Mr|Mrs|Ms|Dr|Prof|Rev|St|Gen|Col|Capt|Lt|Sgt|Gov|Sen|vs|etc)$') { $sentence = $i+1; $size += 8 }
+            if ($Text[$before] -cne '.' -or $word -cnotmatch '^(\p{Lu}|Mr|Mrs|Ms|Dr|Prof|Rev|St|Gen|Col|Capt|Lt|Sgt|Gov|Sen|vs|etc)$') { $sentence = $i+1 }
         }
         elseif (",;:`u{2013}`u{2014}".Contains($Text[$before])) { $mark = $i+1 }
     }
     $words = $Text.Substring($At,$end-$At).Split([char[]]$null,[StringSplitOptions]::RemoveEmptyEntries)
     [pscustomobject]@{ Text=($words -join ' '); Next=$end }
 }
-
-# The most ticks (80 a second) one piece may have. The input holds 2048 and may
-# still have 447 of them waiting for more speech before it can hand any over.
-$KokorokuPieceTicks = 1600
 
 function Connect-KokorokuLive {
     param([Parameter(Mandatory)] $Link,[Parameter(Mandatory)] $Live,[Parameter(Mandatory)][string] $Name,
@@ -96,53 +91,15 @@ function Connect-KokorokuLive {
                     $at = $piece.Next
                     if ($piece.Text -match '[\p{L}\p{N}]') { Add-KokoroLiveText $Live $piece.Text @chosen; $pieces++ }
                 }
-                # One piece the front end refuses must not end the session.
-                while ($Live.Waiting.Count -and $Live.Waiting.Peek().Error) {
-                    $failed = $Live.Waiting.Dequeue()
-                    # The input was already promised this piece and takes no other
-                    # until it forgets it, with what it had not handed over yet.
-                    if ($failed['Planned']) { $Live.Feed.Drop(); $Live.Asked = [Math]::Min($Live.Asked,$Live.Feed.Sets) }
-                    $Link.Skip($request.Id,$failed.Error)
-                    $skipped++
-                }
-                if ($at -lt $text.Length -and !$Live.Waiting.Count) { continue }
-                # Only the front end knows how long a piece comes out. One too long
-                # for the input is cut again, before the session has seen it.
                 $next = if ($Live.Waiting.Count) { $Live.Waiting.Peek() }
-                $known = !$next -or $next.Error -or $next['F0']
-                if ($next -and !$next.Error -and $next['F0'] -and !$next['Planned'] -and $next.F0.Length -gt $KokorokuPieceTicks) {
-                    $limit = if ($next['Limit']) { $next.Limit -shr 1 } else { 100 }
-                    $later = $Live.Waiting.ToArray()
-                    $Live.Waiting.Clear()
-                    if ($limit -lt 6) {
-                        $Link.Skip($request.Id,'A piece came out longer than the generator takes at once')
-                        $skipped++
-                    }
-                    else {
-                        $pieces--
-                        for ($from=0; $from -lt $next.Text.Length; ) {
-                            $piece = Get-KokorokuPiece $next.Text $from $limit
-                            $from = $piece.Next
-                            if ($piece.Text -match '[\p{L}\p{N}]') { Add-KokoroLiveText $Live $piece.Text @chosen; $pieces++ }
-                        }
-                        foreach ($job in $Live.Waiting) { $job['Limit'] = $limit }
-                    }
-                    for ($i=1; $i -lt $later.Length; $i++) { $Live.Waiting.Enqueue($later[$i]) }
-                    continue
-                }
-                try {
-                    if ($known) { $worked = Step-KokoroLive $Live }
-                    else {
-                        # Its length may become known at any moment: kept out of sight.
-                        $later = $Live.Waiting
-                        $Live.Waiting = [Collections.Generic.Queue[object]]::new()
-                        try { $worked = Step-KokoroLive $Live -Hold } finally { $Live.Waiting = $later }
-                    }
-                }
+                try { $worked = Step-KokoroLive $Live }
                 catch {
-                    # Refused since the check above.
-                    if ($Live.Waiting.Count -and $Live.Waiting.Peek().Error) { continue }
-                    throw
+                    # One piece the front end refuses must not end the session,
+                    # which has taken it away. Anything else that fails does.
+                    if (!$next -or !$next.Error -or ($Live.Waiting.Count -and [object]::ReferenceEquals($Live.Waiting.Peek(),$next))) { throw }
+                    $Link.Skip($request.Id,$next.Error)
+                    $skipped++
+                    continue
                 }
                 foreach ($piece in $Live.Sound) {
                     $sent = 0

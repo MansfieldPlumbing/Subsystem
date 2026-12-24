@@ -184,31 +184,22 @@ Assert-That ($link.Written -eq 240000 -and [Math]::Abs($shown-10/$seconds)/$show
 # The connection script, with stand-ins for the four live session functions it
 # calls. Each step makes 200 ms of a marker sound, one value per request.
 . "$PSScriptRoot/../scripts/apps/KokorokuLive.ps1"
-$live = @{Waiting=[Collections.Generic.Queue[object]]::new();Sound=[Collections.Generic.List[byte[]]]::new();Taken=0;Said=0;LevelMs=0.0;PackMs=0.0;DspWaitMs=0.0;Voice='';Spoken=[Collections.Generic.List[string]]::new();Starts=0;Stops=0;Clears=0;Drops=0;Asked=9;Crew=@();Wake=$null;Feed=$null}
-$live.Feed = [pscustomobject]@{Flushed=$true;Next=0;Sets=7} | Add-Member -PassThru ScriptMethod Ready { $false } | Add-Member -PassThru ScriptMethod Drop { $live.Drops++ }
+$live = @{Waiting=[Collections.Generic.Queue[object]]::new();Sound=[Collections.Generic.List[byte[]]]::new();Taken=0;Said=0;LevelMs=0.0;PackMs=0.0;DspWaitMs=0.0;Voice='';Spoken=[Collections.Generic.List[string]]::new();Starts=0;Stops=0;Clears=0;Crew=@();Wake=$null;Feed=$null}
+$live.Feed = [pscustomobject]@{Flushed=$true;Next=0} | Add-Member -PassThru ScriptMethod Ready { $false }
 function Start-KokoroLive($Live) { $Live.Starts++ }
 function Add-KokoroLiveText($Live,[string[]] $Text,[string] $Voice) { $Live.Voice=$Voice; $Live.Said++; 
     $refused = if ($Text[0].Contains('Zanzibar')) { "Cannot say '$($Text[0])' at line 3" }
-    foreach ($i in 1..$(if ($Text[0] -ceq 'long') { 500 } elseif ($Text[0].Contains('slow')) { 1 } else { 5 })) { $job = @{Text=$Text[0];Error=$refused;F0=$null}; $Live.Waiting.Enqueue($job); $script:Jobs.Add($job) }
+    foreach ($i in 1..$(if ($Text[0] -ceq 'long') { 500 } else { 5 })) { $Live.Waiting.Enqueue(@{Text=$Text[0];Error=$refused}) }
 }
-# A piece's length is known only once a step has passed: 20 ticks, or 400 a word
-# for slow ones. Like the real input this takes no piece of more than 1600.
-function Step-KokoroLive($Live,[switch] $Hold) {
-    if ($Hold) {
-        foreach ($job in $script:Jobs) { if (!$job.F0) { $job.F0 = [float[]]::new($(if ($job.Text.Contains('slow')) { 400*$job.Text.Split(' ').Count } else { 20 })) } }
-        $script:Jobs.Clear()
-        return $false
-    }
+# Like the real one, a step takes a failed piece away and reports it once.
+function Step-KokoroLive($Live) {
     if (!$Live.Waiting.Count) { return $false }
-    $job = $Live.Waiting.Peek()
-    if (!$job.F0 -or $job.F0.Length -gt 1600) { throw 'A piece went in before its length was known, or too long' }
-    if ($job.Text.Contains('breaks') -and !$job['Planned']) { $job.Planned = $true; $job.Error = 'The front end broke'; return $true }
+    if ($Live.Waiting.Peek().Error) { throw $Live.Waiting.Dequeue().Error }
     $Live.Spoken.Add($Live.Waiting.Dequeue().Text)
     $marks = [int16[]]::new(4800); [Array]::Fill($marks,[int16](1000*$Live.Said))
     $bytes = [byte[]]::new(9600); [Buffer]::BlockCopy($marks,0,$bytes,0,9600); $Live.Sound.Add($bytes)
     return $true
 }
-$script:Jobs = [Collections.Generic.List[object]]::new()
 function Clear-KokoroLive($Live) { $Live.Clears++; $Live.Waiting.Clear() }
 function Wait-KokoroLive($Live,[switch] $Stop) { $Live.Stops++ }
 $script:Turn = 0
@@ -266,22 +257,6 @@ foreach ($part in 'Phone: Test 1','Now: thermal throttling none','Files 1234','t
 foreach ($word in 'Zanzibar','Sentence','comma','refused') { Assert-That ($report -notmatch $word) "The results contain the spoken word '$word'" }
 $app.Answer('copied',''); [void](Show-Frame 'copied'); Assert-That ($app.Notice.StartsWith('Results copied')) 'Copying was not confirmed'
 'PASS copied results carry the figures, the device and the voice, and none of the text'
-
-# Many short sentences have many pauses, and a piece can still come out longer
-# than the input takes: it is cut again, in its place. One the front end fails on
-# after the input was promised it is forgotten there too.
-Assert-That ((Get-KokorokuPiece ('Yes. '*60) 0).Next -lt 90) 'The pauses of short sentences do not count'
-$live.Spoken.Clear(); $script:Turn = 0
-$live.Said = 0
-$slow = 'A slow one two three four five, slow six seven eight nine ten, slow eleven twelve.'
-Connect-KokorokuLive -Link $link -Live $live -Name 'Stand-in' -Voices ([ordered]@{af_heart='Heart';test_b='Second'}) -Until {
-    $script:Turn++
-    if ($script:Turn -eq 1) { [void]$link.Test("First.`n`n$slow`n`nThis breaks.`n`nThe end.") }
-    return $script:Turn -ge 3
-}
-Assert-That ((($live.Spoken | Select-Object -Unique) -join ' ') -ceq "First. $slow The end.") "Heard: $(($live.Spoken | Select-Object -Unique) -join ' / ')"
-Assert-That ($link.Skipped -eq 5 -and $link.Failure -eq '' -and $live.Drops -eq 5 -and $live.Asked -eq 7) "Skipped $($link.Skipped), dropped $($live.Drops), failure '$($link.Failure)'"
-'PASS a piece that comes out too long is cut again and loses no words, and a broken one does not stop the rest'
 
 # Text: typed, pasted, opened, and edited with keys.
 $app.Input(4); [void](Show-Frame 'text')
