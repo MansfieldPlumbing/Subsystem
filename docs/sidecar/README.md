@@ -1,5 +1,7 @@
 # Google AI Studio assignments
 
+> Dated record, December 16, 2026: prompts for separate Google AI Studio projects. They are not instructions for an agent working in this repository. See [ROADMAP.md](../../ROADMAP.md).
+
 Start Settings and Rotation first in separate projects. Cube, Graphics and Colors can follow independently on the same frozen base. Review each milestone before approving the next. Keep session ownership, focus routing, PTY lifetime, PSC lowering, STS metadata and device integration with the maintainer. Merge by reviewed hunks because Settings and Cube share Workspace.psm1, and Settings and Colors share Start-Console.ps1. Rebuild and test together before shipping.
 
 For each job combine the shared instructions with its assignment below. Replace JOB with the lowercase job name. For BOOT use the adjacent setup.sh and runner.sh saved under public/pwsh/JOB/ with LF endings and invoke bash public/pwsh/JOB/setup.sh JOB from the app root. Source only the generated private env in a dedicated shell.

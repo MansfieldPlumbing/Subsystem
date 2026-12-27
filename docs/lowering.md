@@ -2,8 +2,8 @@
 
 Status: mechanism in use for the managed host; console lowering not started.
 Findings dated 2026-10-02. The execution model this serves is in
-[AGENTS.md](../AGENTS.md) ("PowerShell orchestrates, lowered code runs hot
-paths").
+AGENTS.md as it was before November 2, 2026 (`git show f2998d9^:AGENTS.md`,
+"PowerShell orchestrates, lowered code runs hot paths").
 
 ## When to lower
 

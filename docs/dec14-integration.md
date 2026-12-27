@@ -1,5 +1,7 @@
 # Android workspace integration
 
+> Dated record, December 14, 2026. The current state is on main; see [ROADMAP.md](../ROADMAP.md).
+
 ## Recovery
 
 Published main at 994eced includes ee29c1d and the whole native branch.

@@ -1,6 +1,7 @@
 # Console core on Android devices: test protocol
 
-Completed 2026-09-27. The results are recorded in `AGENTS.md` and the checked
+Completed 2026-09-27. The results are recorded in
+`git show f2998d9^:AGENTS.md` and the checked
 console item in `ROADMAP.md`. This file is the reproducible protocol for the
 two device tests.
 
