@@ -1,5 +1,7 @@
 # ARM64 Codex on Android
 
+> Dated record, December 14, 2026. The current state is on main; see [ROADMAP.md](../ROADMAP.md).
+
 The combined branch is `codex/dec14-console-native`. The physical test used
 source commit `a551965a58ef44f71199cbb22ac560d5681a6b7a`. It was built
 with a local test signer, a separate application ID and debugging enabled

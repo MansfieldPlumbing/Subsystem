@@ -1,16 +1,21 @@
 # Pwsh roadmap
 
+Pwsh is this repository's earlier name. It is now Subsystem. The older code that
+was called Subsystem is in `subsystem-research`.
+
 This is the single implementation roadmap. A checked item names the gate or
 receipt that proves it; an unchecked item is planned, not done. Proofs and
-their evidence classes live in `AGENTS.md` (Established facts) and
-`docs/DEVELOPER.md`; design notes live in `docs/`.
+their evidence classes live in `docs/DEVELOPER.md` and in the longer `AGENTS.md`
+(Established facts) that was shortened on November 2, 2026
+(`git show f2998d9^:AGENTS.md`); design notes live in `docs/`.
 
 The [implementation plan](docs/implementation-plan.md) sequences the work;
 the roadmap owns status, and the separate audit retains source observations.
 
 ## Current priorities (2026-10-10)
 
-This is the current queue, superseding earlier dated priority lists. Deliver
+This queue was written on October 10, 2026 and has not been reordered since; ask
+Scott before starting from it. It supersedes earlier dated priority lists. Deliver
 useful slices independently; a complete foundation framework is not a shipping
 prerequisite. These spikes remain open until exercised on their claimed targets.
 
@@ -64,13 +69,14 @@ the profile. Application scripts execute inside that runtime; native and JNI
 bindings connect them to Android APIs. This build-and-host path does not imply
 that every application script is compiled to native code.
 
-The current preview contains no DEX. The fixed Java subclasses planned below
-are additional Android integration work, gated separately from the existing
-native startup path. Console hosting, bindings, remoting and application
+The APK contains two DEX files: the owned activity peer and the pinned runtime's
+crypto DEX. `setup.ps1` refuses any other. The further Java subclasses planned
+below are additional Android integration work, gated separately from the native
+startup path. Console hosting, bindings, remoting and application
 lifetime remain subject to the explicit gates in this roadmap.
 
-The current build inputs pin PowerShell 7.7.0-preview.5 and .NET
-11.0.0-rc.1.26425.128.
+The current build inputs pin PowerShell 7.7.0 and .NET 11.0.0
+(`lib/manifest.json`, checked December 27, 2026).
 
 ## Xamarin-free scripting parity restoration (2026-10-10)
 

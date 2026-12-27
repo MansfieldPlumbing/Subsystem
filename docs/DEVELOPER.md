@@ -1,7 +1,9 @@
 # Developer guide
 
 This guide describes the current 1.0-preview repository. Project rules live in
-`AGENTS.md`, the public capability boundary lives in `README.md`, and all future
+`AGENTS.md`, which was shortened on November 2, 2026. Pages here that cite its
+sections, such as Established facts, mean the longer version before that:
+`git show f2998d9^:AGENTS.md`. The public capability boundary lives in `README.md`, and all future
 work belongs in `ROADMAP.md`.
 
 ## 1. Build premise
@@ -66,15 +68,15 @@ directory. Signing keys and package caches never belong in the repository.
 digest; every other source address, package identity, revision and digest is
 read from the verified manifest.
 
-The current manifest contains 18 package entries. A target selects 16 of them,
+The current manifest contains 16 package entries. A target selects 14 of them,
 including its one RID-specific runtime pack. Current release inputs are:
 
-- .NET runtime `11.0.0-rc.1.26425.128`;
+- .NET runtime `11.0.0`;
 - Android build metadata `37.0.0-rc.1.2257`;
-- PowerShell and SMA `7.7.0-preview.4`.
+- PowerShell and SMA `7.7.0`.
 
-`docs/assembly-audit.md` and `docs/powershell-load-behavior.md` study a possible
-PowerShell preview.5 payload. They are not the current release manifest.
+`docs/assembly-audit.md` and `docs/powershell-load-behavior.md` study a
+PowerShell preview.5 payload. They are records, not the current release manifest.
 
 ## 5. Targets
 
@@ -94,8 +96,9 @@ flag. Do not normalize either difference away.
 
 ## 6. Current APK and startup
 
-The preview APK contains no DEX and no .NET for Android components. Its
-application has `android:hasCode="false"` and uses the framework
+The preview APK contains two DEX files, the owned activity peer and the pinned
+runtime's crypto DEX, and no libmonodroid or libxamarin-app. Its application has
+`android:hasCode="true"` and uses an owned subclass of
 `android.app.NativeActivity` with `android.app.lib_name` set to `pwsh-host`.
 
 Startup is:
@@ -151,7 +154,8 @@ permissions and ABI control flow are checked before packaging.
 Gates 2a through 2d pass on the x86-64 emulator, the arm64 phone and the arm32
 device. The same three backends have receipts for JNI calls, Android `Canvas`
 text and color, the 63-vector console model, input consumption and resize
-reflow. `AGENTS.md` records the exact claim boundaries and receipt dates.
+reflow. The longer `AGENTS.md` (see the top of this page) records the exact claim
+boundaries and dates.
 
 These receipts do not prove the remaining compatibility assembly, exact frozen
 CellCanvas execution, the integrated terminal, recovery UI, production startup
@@ -204,7 +208,7 @@ replace a build gate or produce bytes that ship.
 ## 11. Where to continue
 
 - `ROADMAP.md`: ordered implementation and release gates.
-- `AGENTS.md`: repository rules and established facts.
+- `AGENTS.md`: repository rules.
 - `docs/android-facade.md`: gate 2e compatibility boundary.
 - `docs/host.md`: planned host lifecycle and runspace dispatch.
 - `docs/shell.md`: planned event, frame and remote-consumer contracts.
