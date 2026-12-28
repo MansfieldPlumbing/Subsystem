@@ -224,7 +224,7 @@ CLI are not build tools; the pinned .NET runtime libraries remain dependencies.
 - [ ] **Phase D: unchanged-profile comparisons.** Compare one profile per
   contract item with the Xamarin-based 0804758 build and the restored host,
   independently on x86-64, arm64 and arm32. No parity claim until those outputs
-  agree. Commit each accepted phase; do not push.
+  agree. Commit and push each accepted phase.
 
 ## Verified checkpoints
 
