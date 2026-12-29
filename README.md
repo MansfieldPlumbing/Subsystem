@@ -1,3 +1,5 @@
+<!-- Generated from docs/readme-source.md by tools/Update-Readme.ps1. -->
+
 # Subsystem - A PowerShell subsystem for Android.
 
 > A bespoke SDK in one PowerShell script, bringing in-process PowerShell
