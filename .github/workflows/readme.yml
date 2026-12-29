@@ -30,5 +30,6 @@ jobs:
           if ($env:BASE_SHA -notmatch '^[0-9a-f]{40}$' -or $env:BASE_SHA -eq ('0' * 40)) {
             throw 'A valid comparison base is required.'
           }
-          "HEAD $env:GITHUB_SHA refs/heads/main $env:BASE_SHA" | ./tools/Test-PendingChanges.ps1 -PrePush
+          "HEAD $env:GITHUB_SHA refs/heads/main $env:BASE_SHA" |
+            pwsh -NoProfile -NonInteractive -File ./tools/Test-PendingChanges.ps1 -PrePush
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
