@@ -1,0 +1,35 @@
+name: README verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  readme:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Generate and verify README
+        shell: pwsh
+        run: |
+          ./tools/Update-Readme.ps1
+          ./tools/Update-Readme.ps1 -Check
+          git diff --exit-code -- README.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check committed changes for private data
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ($env:BASE_SHA -notmatch '^[0-9a-f]{40}$' -or $env:BASE_SHA -eq ('0' * 40)) {
+            throw 'A valid comparison base is required.'
+          }
+          "HEAD $env:GITHUB_SHA refs/heads/main $env:BASE_SHA" |
+            pwsh -NoProfile -NonInteractive -File ./tools/Test-PendingChanges.ps1 -PrePush
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
