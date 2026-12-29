@@ -122,6 +122,15 @@ Google TV makes arm32 harder than a phone would:
 
 ## Design
 
+Subsystem provides Android host, runspace and platform integration contracts.
+Its direction is a coherent, self-contained PowerShell production source,
+using PSC's typed compilation and native execution facilities. PSC owns reusable
+compilation and lowering, while model-specific computation belongs in PowerML.
+The current CoreCLR and PowerShell hosting path remains a compatibility and
+bootstrap obligation during migration. Native execution requires separate
+verification of the compiled workload and its lifecycle on the intended ABI.
+See [AGENTS.md](AGENTS.md) for the governing development and qualification rules.
+
 **The build script is inside the thing it builds.** The assemblies `setup.ps1`
 relies on are all among the 98 it ships, because a PowerShell host and an APK
 builder need the same things:
