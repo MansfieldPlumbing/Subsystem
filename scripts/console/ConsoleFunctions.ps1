@@ -21,6 +21,19 @@ foreach ($entry in $aliases.GetEnumerator()) {
     else { Set-Alias -Name $entry.Key -Value $entry.Value -Scope Global }
 }
 
+# The next line typed at the console while this command runs. The console hands it over only while this waits, and Ctrl+C
+# ends the wait. The wait is in short steps because a stop cannot interrupt a blocking .NET call.
+function global:Read-ConsoleLine {
+    if (!$ConsoleInput) { throw 'This host has no console input.' }
+    $line = $null
+    $ConsoleInput.Asked.Set()
+    try {
+        while (!$ConsoleInput.Lines.TryTake([ref]$line, 100)) {}
+        $line
+    }
+    finally { $ConsoleInput.Asked.Reset() }
+}
+
 function global:Set-ConsoleLocation {
     [CmdletBinding(DefaultParameterSetName='Path')]
     param([Parameter(Position=0,ParameterSetName='Path')][string]$Path,

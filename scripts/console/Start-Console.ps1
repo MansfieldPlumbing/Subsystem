@@ -894,8 +894,16 @@ Register-ActivityDestroyHandler {
 }
 
 function global:Invoke-ConsoleCommand {
-    if ($global:ShellTabs.Active.Session.Invocation) { return }
     $m = $global:ShellTabs.Active.Model
+    $session = $global:ShellTabs.Active.Session
+    if ($session.Invocation) {
+        # only a command that asked for a line gets one; otherwise the text stays in the editor
+        if (!$session.Typed.Asked.IsSet) { return }
+        $line = $m.Submit()
+        if (Send-ConsoleLine $session $line) { $m.Write('Output', "> $line`n") }
+        $global:ConsoleDirty = $true
+        return
+    }
     $cmd = $m.Submit()
     $syntax=$global:Profiles.Syntax[(Get-ProfileChoice $global:Profiles $global:ShellTabs.Active.ProfileId Syntax)]
     $echo = if ($global:ShellTabs.Settings.Highlight) { Format-ConsoleHighlight $cmd $syntax } else { $cmd }

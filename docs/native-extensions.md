@@ -102,6 +102,11 @@ run should print `ready to cancel`. Cancel it through the console and
 verify the next submission runs and `$LASTEXITCODE` is 137. Record Android
 launch, I/O and cancellation against the signed APK used for the test.
 
+Besides static executables, `-NativeExecutable` admits a position-independent one whose interpreter is
+`/system/bin/linker64`. Use that when the program loads a library the phone's maker publishes, such as `libcdsprpc.so`,
+which a static program cannot. `-NativeLibrary` packages a library beside them under its own name, for a program that loads or starts one.
+`tools/Test-NativeExecutableInput.ps1` checks what is admitted. Not yet run on a device.
+
 ### Codex noninteractive qualification
 
 Prepare the pinned standalone ARM64 musl release on the build PC. The

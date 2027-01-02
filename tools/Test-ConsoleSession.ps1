@@ -82,6 +82,35 @@ try {
     Assert-ConsoleOutput '(?m)^45$'
     Write-Output 'PASS output and editing while running, cancellation and next submission'
 
+    function Wait-ForQuestion {
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $session.Typed.Asked.IsSet) {
+            if (Receive-ConsoleSubmission $session $model) { throw 'The command ended before it asked for a line.' }
+            if ($deadline.Elapsed.TotalSeconds -ge 5) { throw 'No line was asked for within five seconds.' }
+            Start-Sleep -Milliseconds 15
+        }
+    }
+    function Start-ConsoleText([string] $Text) {
+        $model.EditorInsert($Text)
+        Start-ConsoleSubmission $session -Text $model.Submit() -Width $model.GetCols()
+    }
+    if (Send-ConsoleLine $session 'nobody asked') { throw 'A line was taken with no command running.' }
+    Start-ConsoleText 'do { $heard = Read-ConsoleLine; "heard $heard" } while ($heard -cne "bye")'
+    Wait-ForQuestion
+    if (-not (Send-ConsoleLine $session 'one')) { throw 'The line was not taken.' }
+    Wait-ForQuestion
+    if (-not (Send-ConsoleLine $session 'bye')) { throw 'The second line was not taken.' }
+    Wait-ForSubmission
+    Assert-ConsoleOutput '(?m)^heard one\s*\n(.*\n)*heard bye'
+    Start-ConsoleText 'Read-ConsoleLine'
+    Wait-ForQuestion
+    Stop-ConsoleSubmission $session
+    Wait-ForSubmission
+    if ($session.Typed.Asked.IsSet) { throw 'A cancelled command still asks for a line.' }
+    Submit-ConsoleText '"after-cancel"'
+    Assert-ConsoleOutput 'after-cancel'
+    Write-Output 'PASS a running command takes typed lines, and Ctrl+C ends its wait'
+
     Submit-ConsoleText 'function Get-UniqueWorkerCompletion { 46 }'
     $model.EditorInsert('Get-UniqueWorkerComp')
     if (-not (Invoke-ConsoleSessionCompletion $session $model) -or

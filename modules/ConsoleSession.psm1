@@ -244,6 +244,9 @@ function New-ConsoleSession {
     $runspace.ThreadOptions = 'ReuseThread'
     try {
         $runspace.Open()
+        # Lines typed for a running command that asks for them (Read-ConsoleLine).
+        $typed = @{ Lines = [Collections.Concurrent.BlockingCollection[string]]::new(); Asked = [Threading.ManualResetEventSlim]::new() }
+        $runspace.SessionStateProxy.SetVariable('ConsoleInput', $typed)
         # Android loads these assemblies from its mapped store by identity.
         $assemblies = [Reflection.Assembly[]]@(
             [Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Management')
@@ -284,6 +287,7 @@ function New-ConsoleSession {
     catch { $runspace.Dispose(); throw }
     @{
         Runspace = $runspace; Formatter = $formatter; Invocation = $null; Result = $null; Output = $null; Stop = $null
+        Typed = $typed
         Closing = $false; Progress = [Collections.Generic.HashSet[int]]::new()
     }
 }
@@ -315,6 +319,10 @@ function Start-ConsoleSubmission {
     if ($Session.Closing) { throw 'The console session is closed.' }
     if ($Session.Invocation) { throw 'A console command is already running.' }
     Initialize-ConsoleWorker $Session
+    # A line handed to a command that ended without taking it does not reach the next one.
+    $stale = $null
+    while ($Session.Typed.Lines.TryTake([ref]$stale)) {}
+    $Session.Typed.Asked.Reset()
     $pipeline = [powershell]::Create($Session.Runspace)
     try {
         if ($ProfilePath -and ($ProfileSettings -or $StartupCommand)) {
@@ -341,6 +349,15 @@ function Start-ConsoleSubmission {
         $Session.Result = $result
     }
     catch { $pipeline.Dispose(); throw }
+}
+
+# Hands a typed line to the running command, only when it is waiting in Read-ConsoleLine. True when it was handed over.
+function Send-ConsoleLine {
+    param($Session, [string] $Text)
+    if (-not $Session.Invocation -or $Session.Stop -or -not $Session.Typed.Asked.IsSet) { return $false }
+    $Session.Typed.Asked.Reset()
+    $Session.Typed.Lines.Add($Text)
+    $true
 }
 
 function Stop-ConsoleSubmission {
@@ -403,4 +420,4 @@ function Receive-ConsoleSubmission {
 }
 
 Export-ModuleMember -Function Open-SurfaceTab, New-ShellTabs, Receive-ShellTabs, Add-TerminalTab, Add-ConsoleTab, New-ConsoleSession, Close-ConsoleSession, Invoke-ConsoleSessionCompletion,
-    Start-ConsoleSubmission, Stop-ConsoleSubmission, Receive-ConsoleSubmission
+    Start-ConsoleSubmission, Send-ConsoleLine, Stop-ConsoleSubmission, Receive-ConsoleSubmission

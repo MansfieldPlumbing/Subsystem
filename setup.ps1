@@ -68,9 +68,16 @@ param(
     [string] $PscPath = '',
     [switch] $SettingsFirst,
     [string] $SurfacePath = '',
+    # A library the phone's maker publishes to apps, such as libcdsprpc.so for
+    # the Hexagon DSP. Optional at install: other phones still accept the app.
+    [ValidatePattern('^(lib[A-Za-z0-9_.+-]+\.so)?$')]
+    [string] $DeviceLibrary = '',
 
     [string[]] $NativeExecutable = @(),
     [string[]] $NativeExecutableSha256 = @(),
+    # A library that a packaged executable loads or starts from beside itself. It keeps its own name and gets no tab.
+    [string[]] $NativeLibrary = @(),
+    [string[]] $NativeLibrarySha256 = @(),
 
     # The APK signing identity (PKCS#12). Rebuilds must reuse it: Android
     # refuses to upgrade an installed app whose signer changed.
@@ -140,11 +147,14 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
         'cachedirectory'                        { $CacheDirectory = & $value }
         'outputdirectory'                       { $OutputDirectory = & $value }
         'surfacepath'                           { $SurfacePath = & $value }
+        'devicelibrary'                         { $DeviceLibrary = & $value }
         'diagnosticpackagename'                { $DiagnosticPackageName = & $value }
         'settingsfirst'                         { $SettingsFirst = $true }
         'pscpath'                               { $PscPath = & $value }
         'nativeexecutable'                      { $NativeExecutable = & $value }
         'nativeexecutablesha256'                { $NativeExecutableSha256 = & $value }
+        'nativelibrary'                         { $NativeLibrary = & $value }
+        'nativelibrarysha256'                   { $NativeLibrarySha256 = & $value }
         'signingkeypath'                        { $SigningKeyPath = & $value }
         'acceptwriteplan'                       { $AcceptWritePlan = $true }
         'keepintermediates'                     { $KeepIntermediates = $true }
@@ -184,6 +194,19 @@ if ($NativeExecutable -or $NativeExecutableSha256) {
             throw "Invalid or duplicate native tool name '$toolName'."
         }
         if ($NativeExecutableSha256[$i] -notmatch '\A[0-9a-f]{64}\z') { throw "Invalid SHA-256 for '$toolName'." }
+    }
+}
+if ($NativeLibrary -or $NativeLibrarySha256) {
+    if (!$NativeExecutable -or $NativeLibrary.Count -ne $NativeLibrarySha256.Count) {
+        throw '-NativeLibrary requires -NativeExecutable and one pinned -NativeLibrarySha256 per library.'
+    }
+    $libraryNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($i=0; $i -lt $NativeLibrary.Count; $i++) {
+        $libraryName = [IO.Path]::GetFileName($NativeLibrary[$i])
+        if ($libraryName -cnotmatch '\Alib[a-z0-9-]{1,48}\.so\z' -or $libraryName -cmatch '\Alib(pwsh|assembly-store|psl-native|coreclr|clrjit)' -or !$libraryNames.Add($libraryName)) {
+            throw "Invalid, reserved or duplicate native library name '$libraryName'."
+        }
+        if ($NativeLibrarySha256[$i] -notmatch '\A[0-9a-f]{64}\z') { throw "Invalid SHA-256 for '$libraryName'." }
     }
 }
 $script:MinimumSdkVersion = if ($NativeExecutable) { 28 } else { 26 } # bionic posix_spawn is available from API 28
@@ -241,12 +264,16 @@ OPTIONS
                               9  Sign the APK with Signature Scheme v2
   -OutputDirectory <path>   Where emitted artifacts are written.
   -SurfacePath <path>      Compile a trusted Surface script and launch it before Settings.
+  -DeviceLibrary <name>    Ask Android for a library the phone's maker publishes,
+                            such as libcdsprpc.so for the Hexagon DSP.
   -DiagnosticPackageName <package>  Distinct local debug package with an explicit diagnostic signing identity.
   -SettingsFirst            ARM64 PSC ConsoleHost only. Open Settings before loading SMA.
   -PscPath <path>           Compile the ConsoleHost shell with PSC and
                             use the same compiler for APK assembly.
-  -NativeExecutable <path> Package static ARM64 ELFs for ConsoleHost.
+  -NativeExecutable <path> Package ARM64 ELFs for ConsoleHost: static, or bionic PIE.
   -NativeExecutableSha256  One SHA-256 per input, in matching order.
+  -NativeLibrary <path>    A library packaged beside the executables, under its own name.
+  -NativeLibrarySha256     One SHA-256 per library, in matching order.
   -SigningKeyPath <path>    Existing APK signing identity (.pfx). Defaults to
                             PWSH_SIGNING_KEY; its certificate must match the
                             pinned identity. A missing key is never created.
@@ -8380,48 +8407,62 @@ function New-PscApkArchive {
 }
 
 function Read-NativeExecutableInput {
-    param([string] $NativeExecutable, [string] $NativeExecutableSha256)
+    # -Library: a position-independent image that the system linker is given by name, so it need not name an interpreter.
+    param([string] $NativeExecutable, [string] $NativeExecutableSha256, [switch] $Library)
     $name = [IO.Path]::GetFileNameWithoutExtension($NativeExecutable)
-    if ($name -cnotmatch '\A[a-z0-9][a-z0-9-]{0,47}\z') { throw 'Use a lowercase executable name containing letters, digits or hyphens.' }
+    if (-not $Library -and $name -cnotmatch '\A[a-z0-9][a-z0-9-]{0,47}\z') { throw 'Use a lowercase executable name containing letters, digits or hyphens.' }
     $path = (Resolve-Path -LiteralPath $NativeExecutable -ErrorAction Stop).ProviderPath
     $image = [IO.File]::ReadAllBytes($path)
     $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($image))
     if ($digest -ine $NativeExecutableSha256) { throw "Native executable SHA-256 mismatch. Expected $NativeExecutableSha256, read $digest." }
 
-    # Admit little-endian ARM64 ET_EXEC with no ELF interpreter or dynamic table.
-    # Check table bounds before handing the static image to the existing ELF reader.
+    # Admit little-endian ARM64: a static ET_EXEC with no ELF interpreter or dynamic table, or a position-independent
+    # ET_DYN whose interpreter is the system's bionic linker, which can load a maker's library such as libcdsprpc.so.
     if ($image.Length -lt 64 -or [BitConverter]::ToUInt32($image, 0) -ne 0x464c457f -or
         $image[4] -ne 2 -or $image[5] -ne 1 -or $image[6] -ne 1 -or
-        [BitConverter]::ToUInt16($image, 16) -ne 2 -or [BitConverter]::ToUInt16($image, 18) -ne 183 -or
+        [BitConverter]::ToUInt16($image, 16) -notin 2, 3 -or [BitConverter]::ToUInt16($image, 18) -ne 183 -or
         [BitConverter]::ToUInt32($image, 20) -ne 1 -or [BitConverter]::ToUInt16($image, 52) -ne 64 -or
-        [BitConverter]::ToUInt16($image, 54) -ne 56) { throw 'Expected a static ARM64 ELF64 executable.' }
+        [BitConverter]::ToUInt16($image, 54) -ne 56) { throw 'Expected an ARM64 ELF64 executable.' }
+    $pie = [BitConverter]::ToUInt16($image, 16) -eq 3
     $offset = [BitConverter]::ToUInt64($image, 32)
     $count = [BitConverter]::ToUInt16($image, 56)
     if ($count -eq 0 -or $offset -lt 64 -or $offset -gt ($image.Length - 56L * $count)) {
         throw 'The ELF program header table is outside the executable.'
     }
-    for ($i = 0; $i -lt $count; $i++) {
-        $type = [BitConverter]::ToUInt32($image, [int]($offset + 56L * $i))
-        if ($type -in 2, 3) { throw 'The executable requires an ELF dynamic table or interpreter.' }
-    }
-    $elfImage = Read-ElfImage -Image $image
     $entry = [BitConverter]::ToUInt64($image, 24)
     $hasEntry = $false
-    foreach ($segment in $elfImage.Segments) {
-        if ($segment.Type -eq 0x6474e551 -and ($segment.Flags -band 1)) { throw 'The executable requests an executable stack.' }
-        if ($segment.Type -ne 1) { continue }
-        if ($segment.Align -lt 16384 -or ($segment.Align -band ($segment.Align - 1)) -or
-            ($segment.Offset % 16384) -ne ($segment.Address % 16384) -or
-            $segment.Offset -gt $image.Length -or $segment.FileSize -gt ($image.Length - $segment.Offset) -or
-            $segment.FileSize -gt $segment.MemorySize -or ($segment.Flags -band 3) -eq 3) {
+    $interpreter = $null
+    for ($i = 0; $i -lt $count; $i++) {
+        $at = [int]($offset + 56L * $i)
+        $type = [BitConverter]::ToUInt32($image, $at)
+        $flags = [BitConverter]::ToUInt32($image, $at + 4)
+        $from = [BitConverter]::ToUInt64($image, $at + 8)
+        $address = [BitConverter]::ToUInt64($image, $at + 16)
+        $size = [BitConverter]::ToUInt64($image, $at + 32)
+        if (-not $pie -and $type -in 2, 3) { throw 'The executable requires an ELF dynamic table or interpreter.' }
+        if ($type -eq 3) {
+            if ($null -ne $interpreter -or $size -lt 2 -or $size -gt 256 -or $from -gt ($image.Length - $size)) {
+                throw 'The executable has an invalid interpreter entry.'
+            }
+            $interpreter = [Text.Encoding]::ASCII.GetString($image, [int]$from, [int]$size)
+        }
+        if ($type -eq 0x6474e551 -and ($flags -band 1)) { throw 'The executable requests an executable stack.' }
+        if ($type -ne 1) { continue }
+        $memory = [BitConverter]::ToUInt64($image, $at + 40)
+        $align = [BitConverter]::ToUInt64($image, $at + 48)
+        if ($align -lt 16384 -or ($align -band ($align - 1)) -or ($from % 16384) -ne ($address % 16384) -or
+            $from -gt $image.Length -or $size -gt ($image.Length - $from) -or
+            $size -gt $memory -or ($flags -band 3) -eq 3) {
             throw 'The executable has an invalid load segment for 16 KB ARM64 pages.'
         }
-        if (($segment.Flags -band 1) -and $entry -ge $segment.Address -and ($entry - $segment.Address) -lt $segment.FileSize) {
+        if (($flags -band 1) -and $entry -ge $address -and ($entry - $address) -lt $size) {
             $hasEntry = $true
         }
     }
+    if ($Library -and -not $pie) { throw 'A native library must be position independent.' }
+    if ($pie -and -not ($Library -and $null -eq $interpreter) -and $interpreter -cne "/system/bin/linker64`0") { throw 'A position-independent executable must name /system/bin/linker64 as its interpreter.' }
     if (-not $hasEntry) { throw 'The ELF entry point is outside the executable file-backed load segments.' }
-    [pscustomobject]@{ Name = "libpwsh-tool-$name.so"; Bytes = $image; Sha256 = $digest }
+    [pscustomobject]@{ Name = $Library ? [IO.Path]::GetFileName($path) : "libpwsh-tool-$name.so"; Bytes = $image; Sha256 = $digest }
 }
 
 function Invoke-AssembleStep {
@@ -8467,6 +8508,11 @@ function Invoke-AssembleStep {
         $tool = Read-NativeExecutableInput $NativeExecutable[$i] $NativeExecutableSha256[$i]
         & $add "lib/$abi/$($tool.Name)" $tool.Bytes
         Write-Host "[PASS] Installed executable payload: $($tool.Name) | SHA-256 $($tool.Sha256)"
+    }
+    for ($i=0; $i -lt $NativeLibrary.Count; $i++) {
+        $library = Read-NativeExecutableInput $NativeLibrary[$i] $NativeLibrarySha256[$i] -Library
+        & $add "lib/$abi/$($library.Name)" $library.Bytes
+        Write-Host "[PASS] Installed library payload: $($library.Name) | SHA-256 $($library.Sha256)"
     }
 
     $assetNote = ''
@@ -9154,7 +9200,8 @@ function New-BinaryAxmlManifest {
         [int] $TargetSdkVersion = 37,
         [int] $CompileSdkVersion = 37,
         [string] $CompileSdkVersionCodename = "17",
-        [string] $NativeLibraryName = 'pwsh-host'
+        [string] $NativeLibraryName = 'pwsh-host',
+        [string] $DeviceLibrary = ''
     )
 
     $attrNames = @(
@@ -9242,6 +9289,7 @@ function New-BinaryAxmlManifest {
     }
     $otherStrings = @($otherStrings | Where-Object { $_ -notin 'mono.MonoRuntimeProvider', $providerAuthority, 'provider' })
     $otherStrings += @('android.app.lib_name', $NativeLibraryName)
+    if ($DeviceLibrary) { $otherStrings += @('uses-native-library', $DeviceLibrary) }
 
     $allStrings = $attrNames + $otherStrings
     $android = 'http://schemas.android.com/apk/res/android'
@@ -9360,6 +9408,12 @@ function New-BinaryAxmlManifest {
     Write-StartElem 'meta-data' $meta1Attrs 0
     Write-EndElem 'meta-data' 0
 
+    if ($DeviceLibrary) {
+        # API 31 and later: without this element the linker hides the library.
+        # required=false keeps the app installable where it is absent.
+        Write-StartElem 'uses-native-library' @((Attr-String 'name' $DeviceLibrary), (Attr-Bool 'required' $false)) 0
+        Write-EndElem 'uses-native-library' 0
+    }
 
     Write-EndElem 'application' 12
     Write-EndElem 'manifest' 8
@@ -9630,13 +9684,26 @@ function Invoke-Aapt2ManifestCheck {
     finally { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue }
 }
 
+function Assert-DeviceLibrary {
+    param([Parameter(Mandatory)] $Report)
+    $found = @($Report.Elements | Where-Object Name -CEQ 'uses-native-library')
+    if (!$DeviceLibrary) {
+        if ($found.Count) { throw 'The manifest asks for a device library that was not requested.' }
+        return
+    }
+    if ($found.Count -ne 1 -or $found[0].Attributes['name'] -cne $DeviceLibrary -or $found[0].Attributes['required'] -ne 0 -or $found[0].Depth -ne 3) {
+        throw "The manifest does not declare $DeviceLibrary as an optional library of the application."
+    }
+}
+
 function Invoke-ManifestValidation {
     # The inner loop for binary Android XML: production emitters, reader and
     # checks, without the rest of the build. Returns the exit code.
     try {
         [void](Test-AndroidAttributeIds)
-        $native = New-BinaryAxmlManifest -PackageName $script:PackageName -ActivityClassName $script:ActivityClassName -ActivityLabel $script:ApplicationLabel -MinSdkVersion $script:MinimumSdkVersion
+        $native = New-BinaryAxmlManifest -PackageName $script:PackageName -ActivityClassName $script:ActivityClassName -ActivityLabel $script:ApplicationLabel -MinSdkVersion $script:MinimumSdkVersion -DeviceLibrary $DeviceLibrary
         $nativeReport = Test-BinaryAxml -Document $native
+        Assert-DeviceLibrary -Report $nativeReport
         $count = Assert-ManifestAttributeIds -Report $nativeReport
         $controls = Test-ManifestNegativeControls -Document $native
         $adaptive = New-LauncherDrawableAxml -ForegroundResourceId 0x7f010001 -BackgroundResourceId 0x7f020000
@@ -9675,8 +9742,10 @@ function Invoke-ManifestStep {
         -PackageName $script:PackageName `
         -ActivityClassName $script:ActivityClassName `
         -ActivityLabel $script:ApplicationLabel `
-        -MinSdkVersion $script:MinimumSdkVersion
+        -MinSdkVersion $script:MinimumSdkVersion `
+        -DeviceLibrary $DeviceLibrary
     $report = Test-BinaryAxml -Document $manifestBytes
+    Assert-DeviceLibrary -Report $report
     $checkedIds = Assert-ManifestAttributeIds -Report $report
 
     $outputDirectory = Join-Path $OutputDirectory $script:Target.Abi
@@ -10148,7 +10217,7 @@ function Start-PipelineWorker {
     [void]$script:WorkerPowerShell.AddScript({
         param($EventQueue, $ScriptPath, $TargetStep, $Architecture, $DebugRun, $Payload, $Packages,
               $CacheDirectory, $OutputDirectory, $SigningKeyPath, $DeletePackages, $PreviewOnly,
-              $NativeExecutable, $NativeExecutableSha256, $Startup, $PscPath, $SettingsFirst, $SurfacePath, $DiagnosticPackageName, $SideBySide, $Debuggable, $DiagnosticSigningCertificateSha256)
+              $NativeExecutable, $NativeExecutableSha256, $NativeLibrary, $NativeLibrarySha256, $Startup, $PscPath, $SettingsFirst, $SurfacePath, $DeviceLibrary, $DiagnosticPackageName, $SideBySide, $Debuggable, $DiagnosticSigningCertificateSha256)
         Set-StrictMode -Version Latest
         try {
             $arguments = @{
@@ -10162,11 +10231,14 @@ function Start-PipelineWorker {
                 SigningKeyPath  = $SigningKeyPath
                 PscPath         = $PscPath
                 SurfacePath     = $SurfacePath
+                DeviceLibrary   = $DeviceLibrary
                 SideBySide = [bool]$SideBySide
                 Debuggable = [bool]$Debuggable
                 SettingsFirst   = [bool]$SettingsFirst
                 NativeExecutable = $NativeExecutable
                 NativeExecutableSha256 = $NativeExecutableSha256
+                NativeLibrary = $NativeLibrary
+                NativeLibrarySha256 = $NativeLibrarySha256
                 Startup         = $Startup
                 # The write plan was approved before the interface opened.
                 AcceptWritePlan = $true
@@ -10211,6 +10283,7 @@ function Start-PipelineWorker {
         SigningKeyPath  = $SigningKeyPath
         PscPath         = $PscPath
         SurfacePath     = $SurfacePath
+        DeviceLibrary   = $DeviceLibrary
         DiagnosticPackageName = $DiagnosticPackageName
         SideBySide      = $SideBySide
         Debuggable      = $Debuggable
@@ -10218,6 +10291,8 @@ function Start-PipelineWorker {
         SettingsFirst   = [bool]$SettingsFirst
         NativeExecutable = $NativeExecutable
         NativeExecutableSha256 = $NativeExecutableSha256
+        NativeLibrary = $NativeLibrary
+        NativeLibrarySha256 = $NativeLibrarySha256
         Startup         = $Startup
         # The cache question is asked once, on exit from the interface.
         DeletePackages  = $false
