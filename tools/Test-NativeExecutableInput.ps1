@@ -37,6 +37,13 @@ try {
     Test-Image 2 '/system/bin/linker64' 'dynamic table or interpreter'
     Test-Image 3 '' 'must name /system/bin/linker64'
     Test-Image 3 '/lib/ld-musl-aarch64.so.1' 'must name /system/bin/linker64'
+    $image = Join-Path $directory 'probe'
+    $library = Join-Path $directory 'libprobe-arena.so'
+    Test-Image 3 '' 'must name /system/bin/linker64'
+    [IO.File]::Copy($image, $library, $true)
+    $read = Read-NativeExecutableInput $library (Get-FileHash -LiteralPath $library -Algorithm SHA256).Hash -Library
+    if ($read.Name -cne 'libprobe-arena.so') { throw "Library name $($read.Name)" }
+    'PASS a position-independent library keeps its own name'
     'PASS static and bionic PIE executables are admitted; other interpreters are refused'
 }
 finally { [IO.Directory]::Delete($directory, $true) }

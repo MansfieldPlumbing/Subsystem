@@ -75,6 +75,9 @@ param(
 
     [string[]] $NativeExecutable = @(),
     [string[]] $NativeExecutableSha256 = @(),
+    # A library that a packaged executable loads or starts from beside itself. It keeps its own name and gets no tab.
+    [string[]] $NativeLibrary = @(),
+    [string[]] $NativeLibrarySha256 = @(),
 
     # The APK signing identity (PKCS#12). Rebuilds must reuse it: Android
     # refuses to upgrade an installed app whose signer changed.
@@ -150,6 +153,8 @@ for ($i = 0; $i -lt $LongArguments.Count; $i++) {
         'pscpath'                               { $PscPath = & $value }
         'nativeexecutable'                      { $NativeExecutable = & $value }
         'nativeexecutablesha256'                { $NativeExecutableSha256 = & $value }
+        'nativelibrary'                         { $NativeLibrary = & $value }
+        'nativelibrarysha256'                   { $NativeLibrarySha256 = & $value }
         'signingkeypath'                        { $SigningKeyPath = & $value }
         'acceptwriteplan'                       { $AcceptWritePlan = $true }
         'keepintermediates'                     { $KeepIntermediates = $true }
@@ -189,6 +194,19 @@ if ($NativeExecutable -or $NativeExecutableSha256) {
             throw "Invalid or duplicate native tool name '$toolName'."
         }
         if ($NativeExecutableSha256[$i] -notmatch '\A[0-9a-f]{64}\z') { throw "Invalid SHA-256 for '$toolName'." }
+    }
+}
+if ($NativeLibrary -or $NativeLibrarySha256) {
+    if (!$NativeExecutable -or $NativeLibrary.Count -ne $NativeLibrarySha256.Count) {
+        throw '-NativeLibrary requires -NativeExecutable and one pinned -NativeLibrarySha256 per library.'
+    }
+    $libraryNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($i=0; $i -lt $NativeLibrary.Count; $i++) {
+        $libraryName = [IO.Path]::GetFileName($NativeLibrary[$i])
+        if ($libraryName -cnotmatch '\Alib[a-z0-9-]{1,48}\.so\z' -or $libraryName -cmatch '\Alib(pwsh|assembly-store|psl-native|coreclr|clrjit)' -or !$libraryNames.Add($libraryName)) {
+            throw "Invalid, reserved or duplicate native library name '$libraryName'."
+        }
+        if ($NativeLibrarySha256[$i] -notmatch '\A[0-9a-f]{64}\z') { throw "Invalid SHA-256 for '$libraryName'." }
     }
 }
 $script:MinimumSdkVersion = if ($NativeExecutable) { 28 } else { 26 } # bionic posix_spawn is available from API 28
@@ -254,6 +272,8 @@ OPTIONS
                             use the same compiler for APK assembly.
   -NativeExecutable <path> Package ARM64 ELFs for ConsoleHost: static, or bionic PIE.
   -NativeExecutableSha256  One SHA-256 per input, in matching order.
+  -NativeLibrary <path>    A library packaged beside the executables, under its own name.
+  -NativeLibrarySha256     One SHA-256 per library, in matching order.
   -SigningKeyPath <path>    Existing APK signing identity (.pfx). Defaults to
                             PWSH_SIGNING_KEY; its certificate must match the
                             pinned identity. A missing key is never created.
@@ -8387,9 +8407,10 @@ function New-PscApkArchive {
 }
 
 function Read-NativeExecutableInput {
-    param([string] $NativeExecutable, [string] $NativeExecutableSha256)
+    # -Library: a position-independent image that the system linker is given by name, so it need not name an interpreter.
+    param([string] $NativeExecutable, [string] $NativeExecutableSha256, [switch] $Library)
     $name = [IO.Path]::GetFileNameWithoutExtension($NativeExecutable)
-    if ($name -cnotmatch '\A[a-z0-9][a-z0-9-]{0,47}\z') { throw 'Use a lowercase executable name containing letters, digits or hyphens.' }
+    if (-not $Library -and $name -cnotmatch '\A[a-z0-9][a-z0-9-]{0,47}\z') { throw 'Use a lowercase executable name containing letters, digits or hyphens.' }
     $path = (Resolve-Path -LiteralPath $NativeExecutable -ErrorAction Stop).ProviderPath
     $image = [IO.File]::ReadAllBytes($path)
     $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($image))
@@ -8438,9 +8459,10 @@ function Read-NativeExecutableInput {
             $hasEntry = $true
         }
     }
-    if ($pie -and $interpreter -cne "/system/bin/linker64`0") { throw 'A position-independent executable must name /system/bin/linker64 as its interpreter.' }
+    if ($Library -and -not $pie) { throw 'A native library must be position independent.' }
+    if ($pie -and -not ($Library -and $null -eq $interpreter) -and $interpreter -cne "/system/bin/linker64`0") { throw 'A position-independent executable must name /system/bin/linker64 as its interpreter.' }
     if (-not $hasEntry) { throw 'The ELF entry point is outside the executable file-backed load segments.' }
-    [pscustomobject]@{ Name = "libpwsh-tool-$name.so"; Bytes = $image; Sha256 = $digest }
+    [pscustomobject]@{ Name = $Library ? [IO.Path]::GetFileName($path) : "libpwsh-tool-$name.so"; Bytes = $image; Sha256 = $digest }
 }
 
 function Invoke-AssembleStep {
@@ -8486,6 +8508,11 @@ function Invoke-AssembleStep {
         $tool = Read-NativeExecutableInput $NativeExecutable[$i] $NativeExecutableSha256[$i]
         & $add "lib/$abi/$($tool.Name)" $tool.Bytes
         Write-Host "[PASS] Installed executable payload: $($tool.Name) | SHA-256 $($tool.Sha256)"
+    }
+    for ($i=0; $i -lt $NativeLibrary.Count; $i++) {
+        $library = Read-NativeExecutableInput $NativeLibrary[$i] $NativeLibrarySha256[$i] -Library
+        & $add "lib/$abi/$($library.Name)" $library.Bytes
+        Write-Host "[PASS] Installed library payload: $($library.Name) | SHA-256 $($library.Sha256)"
     }
 
     $assetNote = ''
@@ -10190,7 +10217,7 @@ function Start-PipelineWorker {
     [void]$script:WorkerPowerShell.AddScript({
         param($EventQueue, $ScriptPath, $TargetStep, $Architecture, $DebugRun, $Payload, $Packages,
               $CacheDirectory, $OutputDirectory, $SigningKeyPath, $DeletePackages, $PreviewOnly,
-              $NativeExecutable, $NativeExecutableSha256, $Startup, $PscPath, $SettingsFirst, $SurfacePath, $DeviceLibrary, $DiagnosticPackageName, $SideBySide, $Debuggable, $DiagnosticSigningCertificateSha256)
+              $NativeExecutable, $NativeExecutableSha256, $NativeLibrary, $NativeLibrarySha256, $Startup, $PscPath, $SettingsFirst, $SurfacePath, $DeviceLibrary, $DiagnosticPackageName, $SideBySide, $Debuggable, $DiagnosticSigningCertificateSha256)
         Set-StrictMode -Version Latest
         try {
             $arguments = @{
@@ -10210,6 +10237,8 @@ function Start-PipelineWorker {
                 SettingsFirst   = [bool]$SettingsFirst
                 NativeExecutable = $NativeExecutable
                 NativeExecutableSha256 = $NativeExecutableSha256
+                NativeLibrary = $NativeLibrary
+                NativeLibrarySha256 = $NativeLibrarySha256
                 Startup         = $Startup
                 # The write plan was approved before the interface opened.
                 AcceptWritePlan = $true
@@ -10262,6 +10291,8 @@ function Start-PipelineWorker {
         SettingsFirst   = [bool]$SettingsFirst
         NativeExecutable = $NativeExecutable
         NativeExecutableSha256 = $NativeExecutableSha256
+        NativeLibrary = $NativeLibrary
+        NativeLibrarySha256 = $NativeLibrarySha256
         Startup         = $Startup
         # The cache question is asked once, on exit from the interface.
         DeletePackages  = $false
