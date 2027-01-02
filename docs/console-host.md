@@ -396,6 +396,9 @@ A command that wants to stay open calls `Read-ConsoleLine`. While it waits, Ente
 instead of starting a command; Ctrl+C ends the wait. This is not a host user interface: `Read-Host` and prompts for
 parameters still have nowhere to read from.
 
+`-DeviceLibrary <name>` asks Android for a library the phone's maker publishes, such as `libcdsprpc.so` for the Hexagon
+DSP. It is optional at install, so other phones still accept the app.
+
 The December 14 independent check used combined tree
 `dec0fa4833e10eae92625adef96748a65f4d991c`. Astra signed the 15,527,063-byte
 APK with the pinned identity, verified all 24 entries and matched the eight
