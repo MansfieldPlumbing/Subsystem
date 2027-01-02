@@ -252,7 +252,7 @@ OPTIONS
   -SettingsFirst            ARM64 PSC ConsoleHost only. Open Settings before loading SMA.
   -PscPath <path>           Compile the ConsoleHost shell with PSC and
                             use the same compiler for APK assembly.
-  -NativeExecutable <path> Package static ARM64 ELFs for ConsoleHost.
+  -NativeExecutable <path> Package ARM64 ELFs for ConsoleHost: static, or bionic PIE.
   -NativeExecutableSha256  One SHA-256 per input, in matching order.
   -SigningKeyPath <path>    Existing APK signing identity (.pfx). Defaults to
                             PWSH_SIGNING_KEY; its certificate must match the
@@ -8395,38 +8395,50 @@ function Read-NativeExecutableInput {
     $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($image))
     if ($digest -ine $NativeExecutableSha256) { throw "Native executable SHA-256 mismatch. Expected $NativeExecutableSha256, read $digest." }
 
-    # Admit little-endian ARM64 ET_EXEC with no ELF interpreter or dynamic table.
-    # Check table bounds before handing the static image to the existing ELF reader.
+    # Admit little-endian ARM64: a static ET_EXEC with no ELF interpreter or dynamic table, or a position-independent
+    # ET_DYN whose interpreter is the system's bionic linker, which can load a maker's library such as libcdsprpc.so.
     if ($image.Length -lt 64 -or [BitConverter]::ToUInt32($image, 0) -ne 0x464c457f -or
         $image[4] -ne 2 -or $image[5] -ne 1 -or $image[6] -ne 1 -or
-        [BitConverter]::ToUInt16($image, 16) -ne 2 -or [BitConverter]::ToUInt16($image, 18) -ne 183 -or
+        [BitConverter]::ToUInt16($image, 16) -notin 2, 3 -or [BitConverter]::ToUInt16($image, 18) -ne 183 -or
         [BitConverter]::ToUInt32($image, 20) -ne 1 -or [BitConverter]::ToUInt16($image, 52) -ne 64 -or
-        [BitConverter]::ToUInt16($image, 54) -ne 56) { throw 'Expected a static ARM64 ELF64 executable.' }
+        [BitConverter]::ToUInt16($image, 54) -ne 56) { throw 'Expected an ARM64 ELF64 executable.' }
+    $pie = [BitConverter]::ToUInt16($image, 16) -eq 3
     $offset = [BitConverter]::ToUInt64($image, 32)
     $count = [BitConverter]::ToUInt16($image, 56)
     if ($count -eq 0 -or $offset -lt 64 -or $offset -gt ($image.Length - 56L * $count)) {
         throw 'The ELF program header table is outside the executable.'
     }
-    for ($i = 0; $i -lt $count; $i++) {
-        $type = [BitConverter]::ToUInt32($image, [int]($offset + 56L * $i))
-        if ($type -in 2, 3) { throw 'The executable requires an ELF dynamic table or interpreter.' }
-    }
-    $elfImage = Read-ElfImage -Image $image
     $entry = [BitConverter]::ToUInt64($image, 24)
     $hasEntry = $false
-    foreach ($segment in $elfImage.Segments) {
-        if ($segment.Type -eq 0x6474e551 -and ($segment.Flags -band 1)) { throw 'The executable requests an executable stack.' }
-        if ($segment.Type -ne 1) { continue }
-        if ($segment.Align -lt 16384 -or ($segment.Align -band ($segment.Align - 1)) -or
-            ($segment.Offset % 16384) -ne ($segment.Address % 16384) -or
-            $segment.Offset -gt $image.Length -or $segment.FileSize -gt ($image.Length - $segment.Offset) -or
-            $segment.FileSize -gt $segment.MemorySize -or ($segment.Flags -band 3) -eq 3) {
+    $interpreter = $null
+    for ($i = 0; $i -lt $count; $i++) {
+        $at = [int]($offset + 56L * $i)
+        $type = [BitConverter]::ToUInt32($image, $at)
+        $flags = [BitConverter]::ToUInt32($image, $at + 4)
+        $from = [BitConverter]::ToUInt64($image, $at + 8)
+        $address = [BitConverter]::ToUInt64($image, $at + 16)
+        $size = [BitConverter]::ToUInt64($image, $at + 32)
+        if (-not $pie -and $type -in 2, 3) { throw 'The executable requires an ELF dynamic table or interpreter.' }
+        if ($type -eq 3) {
+            if ($null -ne $interpreter -or $size -lt 2 -or $size -gt 256 -or $from -gt ($image.Length - $size)) {
+                throw 'The executable has an invalid interpreter entry.'
+            }
+            $interpreter = [Text.Encoding]::ASCII.GetString($image, [int]$from, [int]$size)
+        }
+        if ($type -eq 0x6474e551 -and ($flags -band 1)) { throw 'The executable requests an executable stack.' }
+        if ($type -ne 1) { continue }
+        $memory = [BitConverter]::ToUInt64($image, $at + 40)
+        $align = [BitConverter]::ToUInt64($image, $at + 48)
+        if ($align -lt 16384 -or ($align -band ($align - 1)) -or ($from % 16384) -ne ($address % 16384) -or
+            $from -gt $image.Length -or $size -gt ($image.Length - $from) -or
+            $size -gt $memory -or ($flags -band 3) -eq 3) {
             throw 'The executable has an invalid load segment for 16 KB ARM64 pages.'
         }
-        if (($segment.Flags -band 1) -and $entry -ge $segment.Address -and ($entry - $segment.Address) -lt $segment.FileSize) {
+        if (($flags -band 1) -and $entry -ge $address -and ($entry - $address) -lt $size) {
             $hasEntry = $true
         }
     }
+    if ($pie -and $interpreter -cne "/system/bin/linker64`0") { throw 'A position-independent executable must name /system/bin/linker64 as its interpreter.' }
     if (-not $hasEntry) { throw 'The ELF entry point is outside the executable file-backed load segments.' }
     [pscustomobject]@{ Name = "libpwsh-tool-$name.so"; Bytes = $image; Sha256 = $digest }
 }
